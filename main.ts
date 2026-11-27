@@ -10,8 +10,12 @@
 //   4. For each form, try filter strategies per row: fixed 0..4, minimum signed
 //      sum, fewest distinct byte pairs, and brute force (each filter's real
 //      deflate cost for the row, with the previous 32 KiB as dictionary).
-//   5. Screen every (form, filter) at zlib level 6, then re-deflate the best few
-//      at level 9 (default + filtered strategies) and keep the smallest file.
+//   5. Screen every (form, filter) at zlib level 6, then re-deflate the best two
+//      at level 9 (default strategy) and keep the smallest file.
+//   6. Run the optimal-parsing deflate on the 'brute' candidate's data when it
+//      screened within 5% of the best (the optimal parser prefers it), except
+//      for streams under 20,000 bytes, where it gains ~nothing; keep the
+//      optimal stream only when it is smaller. Match chains are capped at 120.
 //   6. Write IHDR [+ PLTE] [+ tRNS] + IDAT + IEND, CRCs correct, bit depth 8.
 //
 // Deterministic: every choice is a fixed amount of work; no clock, no
@@ -403,19 +407,20 @@ function encode(rgba, width, height) {
     }
   }
   screened.sort((a, b) => a.bytes - b.bytes);
-  // Re-deflate the best few at level 9 (default + filtered strategies); the
-  // level-6 stream is itself a candidate — level 9 is not always smaller.
-  // Keep the smallest of all, counting PLTE/tRNS overhead.
+  // Re-deflate the best two at level 9 (default strategy only — the filtered
+  // strategy never won on the practice set); the level-6 stream is itself a
+  // candidate — level 9 is not always smaller. Keep the smallest of all,
+  // counting PLTE/tRNS overhead.
   let best = null;
   const tried = new Set();
-  for (const cand of screened.slice(0, 3)) {
+  for (const cand of screened.slice(0, 2)) {
     const key = `${cand.fi}:${String(cand.choice)}`;
     if (tried.has(key)) continue;
     tried.add(key);
     const form = forms[cand.fi];
     const overhead = chunkBytes(form);
     const streams = [cand.zlib];
-    for (const strategy of [constants.Z_DEFAULT_STRATEGY, constants.Z_FILTERED]) {
+    for (const strategy of [constants.Z_DEFAULT_STRATEGY]) {
       streams.push(deflateSync(cand.data, { level: 9, memLevel: 9, strategy }));
     }
     for (const zlib of streams) {
@@ -423,16 +428,34 @@ function encode(rgba, width, height) {
       if (best === null || bytes < best.bytes) best = { form, zlib, bytes, data: cand.data };
     }
   }
-  // Optimal-parsing deflate on the winning filtered data; keep it only when
-  // it is smaller (it verifies its own output by inflating it back).
-  try {
-    const opt = deflateOptimal(best.data);
-    if (opt !== null) {
-      const bytes = opt.length + chunkBytes(best.form);
-      if (bytes < best.bytes) best = { form: best.form, zlib: opt, bytes, data: best.data };
+  // Optimal-parsing deflate; keep it only when it is smaller (it verifies its
+  // own output by inflating it back). Two measured choices here:
+  //   - Input: the 'brute' candidate's filtered data when it screened within
+  //     5% of the best — on the practice set the optimal parser prefers
+  //     brute-filtered data over the level-6 winner's (rich i002: -915 bytes,
+  //     grey i008: -476), and the level-9 stream stays as the fallback, so a
+  //     worse optimal parse can only cost time, never bytes.
+  //   - Skip: streams under 20,000 bytes gain ~nothing from the optimal parse
+  //     (flat images: 0 bytes on the practice set), so keep the zlib stream
+  //     and save ~1 s per image.
+  let optData = best.data;
+  let optForm = best.form;
+  const minScreen = screened[0].bytes;
+  const bruteCand = screened.find((c) => c.choice === 'brute' && c.bytes <= minScreen * 1.05);
+  if (bruteCand !== undefined && bruteCand.data !== best.data) {
+    optData = bruteCand.data;
+    optForm = forms[bruteCand.fi];
+  }
+  if (best.bytes >= 20000) {
+    try {
+      const opt = deflateOptimal(optData);
+      if (opt !== null) {
+        const bytes = opt.length + chunkBytes(optForm);
+        if (bytes < best.bytes) best = { form: optForm, zlib: opt, bytes, data: optData };
+      }
+    } catch {
+      // Keep the zlib stream.
     }
-  } catch {
-    // Keep the zlib stream.
   }
   const chunks = [['IHDR', ihdrOf(width, height, best.form.colourType)]];
   if (best.form.plte !== null) chunks.push(['PLTE', best.form.plte]);
@@ -456,8 +479,8 @@ const OPT_BLOCK = 262144;
 const OPT_WINDOW = 32768;
 const OPT_HASH_BITS = 15;
 const OPT_HASH_SIZE = 1 << OPT_HASH_BITS;
-const CHAIN_GREEDY = 256;
-const CHAIN_OPT = 256;
+const CHAIN_GREEDY = 120;
+const CHAIN_OPT = 120;
 
 const LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
 const LEN_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
