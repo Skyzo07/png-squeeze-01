@@ -19,10 +19,14 @@
 //   6. Run the optimal-parsing deflate on the winner's data OR on the
 //      'brute' candidate's data when it screened within 10% of the best
 //      (the optimal parser prefers brute-filtered data; one stream only — a
-//      second parse would push the run past the 60 s wall). No size floor.
-//      Keep the optimal stream only when it is smaller. Match chains are
-//      capped at 256 for the optimal parse; the greedy seed parse uses 64
-//      (it only seeds Huffman frequencies, and 64 measures best).
+//      second stream never won). No size floor. Keep the optimal stream only
+//      when it is smaller. The parse is skipped on palette forms and on
+//      fixed-filter streams (on the practice set every such parse lost
+//      bytes, while every non-palette brute parse won); on a parsed brute
+//      stream it runs a second iteration with the refined Huffman tables
+//      as the cost model. Match chains are capped at 256 for the optimal
+//      parse; the greedy seed parse uses 64 (it only seeds Huffman
+//      frequencies, and 64 measures best).
 //   6. Write IHDR [+ PLTE] [+ tRNS] + IDAT + IEND, CRCs correct, bit depth 8.
 //
 // Deterministic: every choice is a fixed amount of work; no clock, no
@@ -531,14 +535,27 @@ function encode(rgba, width, height) {
     optData = bruteCand.data;
     optForm = forms[bruteCand.fi];
   }
-  try {
-    const opt = deflateOptimal(optData);
-    if (opt !== null) {
-      const bytes = opt.length + chunkBytes(optForm);
-      if (bytes < best.bytes) best = { form: optForm, zlib: opt, bytes, data: optData };
+  // The optimal parse only ever wins on a brute-filtered, non-palette
+  // stream (practice set: 5/5 such parses won, by 562-11,426 bytes; every
+  // palette parse lost by 146-1,009 bytes and the fixed-filter-0 RGBA parse
+  // lost by 2,516 bytes). Skip it on palette forms and on fixed-filter
+  // streams — the level-9 stream stays, so a skipped parse loses no bytes
+  // on the practice set and only saves the parse time. Iterate (second
+  // optimal parse with refined tables) on the brute streams that are parsed.
+  const optEntry = screened.find((c) => c.data === optData);
+  const optChoice = optEntry === undefined ? null : optEntry.choice;
+  const skipParse = optForm.colourType === 3 || typeof optChoice === 'number';
+  const iterate = !skipParse && optChoice === 'brute';
+  if (!skipParse) {
+    try {
+      const opt = deflateOptimal(optData, iterate);
+      if (opt !== null) {
+        const bytes = opt.length + chunkBytes(optForm);
+        if (bytes < best.bytes) best = { form: optForm, zlib: opt, bytes, data: optData };
+      }
+    } catch {
+      // Keep the zlib stream.
     }
-  } catch {
-    // Keep the zlib stream.
   }
   const chunks = [['IHDR', ihdrOf(width, height, best.form.colourType)]];
   if (best.form.plte !== null) chunks.push(['PLTE', best.form.plte]);
@@ -1026,7 +1043,7 @@ function opsFreq(ops) {
 // Emit one block (dynamic, fixed or stored — whichever is smallest). The
 // Huffman tables are always rebuilt from the op list actually emitted, so
 // every emitted symbol has a code.
-function emitBlock(data, bw, isLast) {
+function emitBlock(data, bw, isLast, iterate) {
   const n = data.length;
   const freqL1 = new Uint32Array(288);
   const freqD1 = new Uint32Array(30);
@@ -1035,7 +1052,7 @@ function emitBlock(data, bw, isLast) {
   ensureTwoSymbols(freqD1);
   const litLen1 = huffmanLengths(freqL1, 15);
   const distLen1 = huffmanLengths(freqD1, 15);
-  const opsO = optimalParse(data, litLen1, distLen1);
+  let opsO = optimalParse(data, litLen1, distLen1);
 
   // Choose between the greedy and the optimal parse, weighing both under the
   // optimal parse's tables (dynamic header estimated from those tables) and
@@ -1055,6 +1072,16 @@ function emitBlock(data, bw, isLast) {
   let bestEst = Math.min(oDyn, oFix);
   if (gDyn < bestEst) { bestOps = opsG; bestEst = gDyn; }
   if (gFix < bestEst) { bestOps = opsG; bestEst = gFix; }
+  // Second iteration (zopfli-style): re-run the optimal parse with the
+  // refined tables from the first optimal parse as the cost model, and
+  // keep it when it scores better under those tables or the fixed tables.
+  if (iterate) {
+    const opsO2 = optimalParse(data, litLenO, distLenO);
+    const o2Dyn = dynEst + opsBits(opsO2, litLenO, distLenO);
+    const o2Fix = 3 + opsBits(opsO2, FIXED_LIT_LEN, FIXED_DIST_LEN);
+    if (o2Dyn < bestEst) { bestOps = opsO2; bestEst = o2Dyn; }
+    if (o2Fix < bestEst) { bestOps = opsO2; bestEst = o2Fix; }
+  }
 
   // Final tables from the chosen op list.
   const { freqL, freqD } = opsFreq(bestOps);
@@ -1115,11 +1142,11 @@ function emitBlock(data, bw, isLast) {
 
 // A whole zlib stream of `data` by optimal parsing, or null on any failure
 // (the caller then keeps zlib's stream). The stream is verified by inflating.
-function deflateOptimal(data) {
+function deflateOptimal(data, iterate) {
   const bw = new OptBitWriter(data.length + 1024);
   for (let off = 0; off < data.length; off += OPT_BLOCK) {
     const block = data.subarray(off, Math.min(data.length, off + OPT_BLOCK));
-    emitBlock(block, bw, off + OPT_BLOCK >= data.length);
+    emitBlock(block, bw, off + OPT_BLOCK >= data.length, iterate);
   }
   bw.align();
   const raw = bw.bytes();

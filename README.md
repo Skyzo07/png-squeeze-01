@@ -35,8 +35,11 @@ Per image, in order:
    length-code endpoints, hash chains capped at 256 for the optimal parse
    and 64 for the greedy seed, dynamic or fixed Huffman blocks per 256 KiB,
    Huffman lengths capped by rebuilding from scaled-down frequencies). The
-   optimal stream is inflated back and compared byte for byte; anything off
-   falls back to zlib.
+   parse is skipped on palette forms and on fixed-filter streams (on the
+   practice set every such parse lost bytes, while every non-palette brute
+   parse won); on a parsed brute stream it runs a second iteration with the
+   refined Huffman tables as the cost model. The optimal stream is inflated
+   back and compared byte for byte; anything off falls back to zlib.
 6. **Write** `IHDR [+ PLTE] [+ tRNS] + IDAT + IEND`, CRCs correct, bit depth
    8, one zlib stream.
 
@@ -45,11 +48,11 @@ environment, no randomness — so two runs write byte-identical output.
 
 ## Measured (kit `grade-local`, `--driver process`, practice set)
 
-- **Score 719,535** (v2: 717,828; baseline fixed-paeth 1.0.0: 420,399 on the
+- **Score 721,873** (v3: 719,535; v2: 717,828; baseline fixed-paeth 1.0.0: 420,399 on the
   same set)
-- Per instance (points): i001 718.4, i002 715.4, i003 713.5, i004 722.0,
-  i005 742.3, i006 714.9, i007 701.9, i008 728.1 — all 8 answered, passed
-- Runtime ≈ 37 s of CPU per full set on the dev machine (v2: ≈ 28 s);
+- Per instance (points): i001 718.4, i002 717.7, i003 717.5, i004 724.0,
+  i005 742.3, i006 719.9, i007 701.9, i008 733.3 — all 8 answered, passed
+- Runtime ≈ 41.5 s of CPU per full set on the dev machine (v3: ≈ 36 s);
   the grading server's wall budget is 60 s (v2 measured ≈ 24 s there)
 - Two executions reproduce byte for byte (determinism checked directly;
   the kit's own scorer confirms every instance pixel-exact)
