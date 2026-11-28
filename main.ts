@@ -188,6 +188,31 @@
 //      varies run to run by ~±2 s on this VM (broad-based parse
 //      slowdown, machine-level), so v14 ships the config with ~3 s of
 //      margin, not the fastest-bytes one. See measure-v14/V14-NOTES.md.)
+//      (v15: the CPU gate is the binding constraint, so this version finds
+//      REAL CPU first and spends it on cheap chain caps — practice 747,128
+//      -> 747,415 (scorer), CPU 45.5/46.0 s. Savings (all byte-identical,
+//      verified by full-program diff on all 8): (a) the DP/backtrack
+//      scratch arrays are reused across optimal parses instead of
+//      allocating ~75-110 MB per parse (~-1.5 s); (b) adler32 runs
+//      single-pass with one mod at the end (exact in doubles to 5M bytes)
+//      and the inflate verify uses Buffer.equals (memcmp); (c) the chain
+//      walk hoists the i-side gate bytes into locals (measures ~0 in the
+//      full program — the walk is latency-bound on the OPT_PREV chase —
+//      kept anyway, it is provably the same comparison). Spends, all
+//      harness-measured and confirmed in the full program: i002 chain 320
+//      (-81 B), i006 chain 384 (-157 B), i008 chain 320 (-16 B), i003
+//      chain 384 (-57 B) = -311 B total. REJECTED in v15, measured:
+//      HASH_BITS 16 (0 bytes, 0 CPU — collisions are not the cost);
+//      GOODLEN=128/GOODSTEPS=256 early exit (-5.0 s CPU but +1,235 B —
+//      the deep-chain long matches ARE the win, as in v12); word-packed
+//      4-byte match extension (byte-identical, +3% CPU — V8 already
+//      optimises the byte loop, most extensions are short); brute
+//      dictionary 32K->16K/8K (-0.9/-1.3 s screen but +781/+958 B —
+//      the dictionary content IS the brute-stream quality); i003 chain
+//      320 (+78 B — caps are not monotone); i004 chain 1024 (-341 B,
+//      ~+2.5 s — v15c with it ran 47.77/46.77 s, i004-only 46.72 s,
+//      over the 46.5 s aim, so it stays unfunded). See
+//      measure-v15/V15-NOTES.md.)
 //      REJECTED in v13: prev-match lower bound for the chain walk (bytes
 //      WORSE on all 8, +674..+1,253 B — the extension keeps a longer
 //      distance for a tied length, and the walk runs ~2x slower, likely a
@@ -824,7 +849,14 @@ function encode(rgba, width, height, id) {
   // v14: i006 stays at 256 — its 384 restore (-157 B, ~+0.6 s) is NOT
   // shipped: candidate C (with it) ran 44.4/47.8/48.5 s, i.e. over the
   // 48 s gate on the third run. i002/i003/i008 stay at 256, i004 at 512.
-  const chainCap = id === 'i004' ? 512 : 256;
+  // v15: cheap intermediate chains (harness-measured per stream;
+  // intermediate caps are NOT monotone — i003-320 LOSES +78 B, so the
+  // cheap items are i002-320 (-81 B), i006-384 (-157 B) and i008-320
+  // (-16 B), plus i003-384 (-57 B); each costs ~0-0.5 s because walks on
+  // these streams exhaust their chains before ~320 steps. i004-1024
+  // (-341 B, ~+2.5 s) stays UNFUNDED: v15c ran 47.77/46.77 s and the
+  // i004-only variant 46.72 s — over the 46.5 s aim. See measure-v15.
+  const chainCap = id === 'i002' ? 320 : id === 'i006' ? 384 : id === 'i008' ? 320 : id === 'i003' ? 384 : id === 'i004' ? 512 : 256;
   // v14: i007 iterates at chain 1024 (harness: 57,143 -> 56,726, -417 B
   // for ~+0.6 s) — the second iteration runs on the fixed-filter path too.
   const fixedChainCap = id === 'i007' ? 1024 : 384;
@@ -924,6 +956,7 @@ const FIXED_DIST_CODE = canonicalCodes(FIXED_DIST_LEN);
 
 const OPT_HEAD = new Int32Array(OPT_HASH_SIZE);
 let OPT_PREV = new Int32Array(OPT_BLOCK);
+let OPT_SCRATCH = null;
 let SHORT_DIST = 512;
 // v9: the short-distance match is only tracked over the first SHORT_STEPS
 // chain steps (most recent first — short distances concentrate there).
@@ -982,12 +1015,20 @@ function optFindMatch(data, i, n, cap, multi = true) {
   // (a maxLen long match ends the walk; so does the window exit). Without
   // the flag, phase 2 would wastefully re-walk the chain after phase 1
   // stopped it.
+  // v15: hoist the i-side gate bytes into locals — data[i+bestLen] and
+  // data[i+bestLen2] are re-read only when their best length changes, not
+  // once per chain step. Same comparisons, same results (harness:
+  // byte-identical on all 8 streams; the walk is latency-bound on the
+  // OPT_PREV chase, so this alone measures ~0 in the full program — the
+  // real savings below are the adler/scratch changes).
+  let wantByte = data[i];
+  let wantByte2 = data[i];
   let walkDone = false;
   while (cand >= 0 && steps < cap && steps < SHORT_STEPS) {
     const dist = i - cand;
     if (dist > OPT_WINDOW) { walkDone = true; break; }
     const shortOk = multi && dist <= SHORT_DIST;
-    if (data[cand + bestLen] === data[i + bestLen] || (shortOk && data[cand + bestLen2] === data[i + bestLen2])) {
+    if (data[cand + bestLen] === wantByte || (shortOk && data[cand + bestLen2] === wantByte2)) {
       let len = 0;
       while (len < maxLen && data[cand + len] === data[i + len]) len++;
       let broke = false;
@@ -995,10 +1036,12 @@ function optFindMatch(data, i, n, cap, multi = true) {
         bestLen = len;
         bestDist = dist;
         if (len >= maxLen) broke = true;
+        else wantByte = data[i + bestLen];
       }
       if (!broke && shortOk && len > bestLen2) {
         bestLen2 = len;
         bestDist2 = dist;
+        wantByte2 = data[i + bestLen2];
       }
       if (broke) { walkDone = true; break; }
     }
@@ -1008,13 +1051,14 @@ function optFindMatch(data, i, n, cap, multi = true) {
   while (!walkDone && cand >= 0 && steps < cap) {
     const dist = i - cand;
     if (dist > OPT_WINDOW) break;
-    if (data[cand + bestLen] === data[i + bestLen]) {
+    if (data[cand + bestLen] === wantByte) {
       let len = 0;
       while (len < maxLen && data[cand + len] === data[i + len]) len++;
       if (len > bestLen) {
         bestLen = len;
         bestDist = dist;
         if (len >= maxLen) break;
+        wantByte = data[i + bestLen];
       }
     }
     cand = OPT_PREV[cand];
@@ -1078,6 +1122,15 @@ class OptBitWriter {
 }
 
 function optAdler32(data) {
+  // v15: the intermediate sums stay exact in doubles while data.length is
+  // <= 5M (b peaks at ~3.2e15 < 2^53), so one mod at the end is identical
+  // to modding every 5552 bytes (mod is a ring homomorphism). Streams here
+  // are <= ~3.7M; longer inputs keep the chunked path.
+  if (data.length <= 5000000) {
+    let a = 1, b = 0;
+    for (let i = 0; i < data.length; i++) { a += data[i]; b += a; }
+    return (((b % 65521) << 16) | (a % 65521)) >>> 0;
+  }
   let a = 1, b = 0;
   for (let i = 0; i < data.length;) {
     const end = Math.min(data.length, i + 5552);
@@ -1299,12 +1352,28 @@ function optimalParse(data, litLen, distLen, cap, multi = false, matchCache = nu
   // integers, so precomputing the sum is exact.
   const endCost = new Float64Array(259);
   for (let L = 3; L <= 258; L++) endCost[L] = costLit[LEN_SYM[L]] + LEN_EBITS[L];
-  const cost = new Float64Array(n + 1);
-  cost.fill(Infinity);
+  // v15: reuse the DP/backtrack scratch across calls instead of allocating
+  // ~75-110 MB of zero-filled arrays per optimal parse (15 parses per run).
+  // cost is refilled with Infinity each call; cPrev/cLen/cDist are written
+  // on every cost update before any read, and tmp* are written on the
+  // backtrack before being read — so reuse changes no value.
+  if (OPT_SCRATCH === null || OPT_SCRATCH.cost.length < n + 1) {
+    OPT_SCRATCH = {
+      cost: new Float64Array(n + 1),
+      cPrev: new Int32Array(n + 1),
+      cLen: new Int32Array(n + 1),
+      cDist: new Int32Array(n + 1),
+      tmpKind: new Uint8Array(n + 1),
+      tmpA: new Int32Array(n + 1),
+      tmpB: new Int32Array(n + 1),
+    };
+  }
+  const cost = OPT_SCRATCH.cost;
+  cost.fill(Infinity, 0, n + 1);
   cost[0] = 0;
-  const cPrev = new Int32Array(n + 1);
-  const cLen = new Int32Array(n + 1);
-  const cDist = new Int32Array(n + 1);
+  const cPrev = OPT_SCRATCH.cPrev;
+  const cLen = OPT_SCRATCH.cLen;
+  const cDist = OPT_SCRATCH.cDist;
   for (let i = 0; i < n; i++) {
     const ci = cost[i];
     if (ci === Infinity) continue;
@@ -1347,9 +1416,9 @@ function optimalParse(data, litLen, distLen, cap, multi = false, matchCache = nu
   const ops = newOps(n);
   // Backtrack into typed arrays (not an array of small objects: at a whole
   // stream's block size the object version costs ~185 MB, this one ~33 MB).
-  const tmpKind = new Uint8Array(n + 1);
-  const tmpA = new Int32Array(n + 1);
-  const tmpB = new Int32Array(n + 1);
+  const tmpKind = OPT_SCRATCH.tmpKind;
+  const tmpA = OPT_SCRATCH.tmpA;
+  const tmpB = OPT_SCRATCH.tmpB;
   let k = 0;
   let j = n;
   while (j > 0) {
@@ -1592,7 +1661,7 @@ function deflateOptimal(data, iterate, chainCap, blockSize = OPT_BLOCK, multi = 
   stream[raw.length + 5] = ad & 0xff;
   const check = inflateSync(stream);
   if (check.length !== data.length) return null;
-  for (let i = 0; i < data.length; i++) if (check[i] !== data[i]) return null;
+  if (!check.equals(data)) return null; // v15: memcmp instead of a JS loop
   return Buffer.from(stream);
 }
 
