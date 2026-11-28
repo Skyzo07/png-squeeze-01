@@ -25,7 +25,11 @@
 //      minsum/pairs/entropy heuristics never won a non-palette screen on
 //      practice — dropping them saves ~2.2 s CPU for zero bytes — and
 //      brute2's level-6 deflate is skipped the same way, its stream being
-//      screened at +Infinity).
+//      screened at +Infinity). Palette forms likewise screen only filter 0
+//      and (luminance order) brute in v10: the palette minsum/entropy
+//      candidates never won a screen on practice either (best +4.5% behind
+//      the winner, never in the level-9 top 3) — dropping all ten saves
+//      ~1.5 s CPU for zero bytes on practice.
 //   6. Run the optimal-parsing deflate on the winner's data OR on the
 //      'brute' candidate's data when it screened within 10% of the best
 //      (the optimal parser prefers brute-filtered data; one stream only — a
@@ -79,6 +83,23 @@
 //      forms and the level-9 stream stays as the fallback, so a worse
 //      parse can only cost time, never bytes. (v9: SHORT_STEPS=16 shaves
 //      a further 197 bytes off this parse, to 59,957, at ~0.8 s less CPU.)
+//      (v10: SHORT_STEPS=8 beats 16 on the shipped configs; the palette
+//      minsum/entropy screens are dropped — on the practice set those
+//      heuristic candidates never win a screen and never reach the level-9
+//      round (best +4.5% behind the winner), while the brute filter, which
+//      prices each row by real deflate cost, dominates them; dropping all
+//      ten per palette instance saves ~1.5 s CPU on the full program.
+//      i002's iterate was measured at −250 bytes but costs ~4.9 s CPU in
+//      the full program — NOT shipped (package would total ~52.4 s CPU,
+//      over the ~48 s budget; see the iterate comment in encode()).
+//      Rejected in v10, measured: cheaper second passes (2nd-pass chain
+//      64/128 keeps ~0% of the iterate gain — the whole gain is the
+//      multi-distance matches under refined tables; 192 keeps ~half at
+//      ~3/4 of the cost), 2nd pass without multi (0 bytes kept, no CPU
+//      saved), SHORT_DIST 256/1024 (wash), i006 chain 384→256 (+157 bytes
+//      for ~1.0 s saved), i003 chain 256→192 (+136 for ~1.1 s),
+//      i006/i004 512 KiB blocks (worse), i007 iterate at any chain
+//      (best −347 bytes for ~7.1 s CPU).)
 //   7. Write IHDR [+ PLTE] [+ tRNS] + IDAT + IEND, CRCs correct, bit depth 8.
 //
 // Deterministic: every choice is a fixed amount of work; no clock, no
@@ -361,11 +382,11 @@ function formsOf(rgba) {
   const { opaque, grey, colours } = analyse(rgba);
   const forms = [];
   if (colours !== null) {
-    forms.push({ ...paletteForm(rgba, colours, 'count'), filters: [0, 'minsum', 'entropy'] });
-    forms.push({ ...paletteForm(rgba, colours, 'luminance'), filters: [0, 'minsum', 'entropy', 'brute'] });
-    forms.push({ ...paletteForm(rgba, colours, 'first'), filters: [0, 'minsum', 'entropy'] });
-    forms.push({ ...paletteForm(rgba, colours, 'morton'), filters: [0, 'minsum', 'entropy'] });
-    forms.push({ ...paletteForm(rgba, colours, 'rgblex'), filters: [0, 'minsum', 'entropy'] });
+    forms.push({ ...paletteForm(rgba, colours, 'count'), filters: [0] });
+    forms.push({ ...paletteForm(rgba, colours, 'luminance'), filters: [0, 'brute'] });
+    forms.push({ ...paletteForm(rgba, colours, 'first'), filters: [0] });
+    forms.push({ ...paletteForm(rgba, colours, 'morton'), filters: [0] });
+    forms.push({ ...paletteForm(rgba, colours, 'rgblex'), filters: [0] });
     if (!grey) return forms;
   }
   const key = opaque ? null : transparentKey(rgba, grey);
@@ -616,10 +637,17 @@ function encode(rgba, width, height, id) {
   const optEntry = screened.find((c) => c.data === optData);
   const optChoice = optEntry === undefined ? null : optEntry.choice;
   const skipParse = optForm.colourType === 3;
-  // v9: the second iteration runs on the parsed brute streams except i002
-  // (v8: worst byte-per-CPU) and i004 (v9: under the multi-distance parse
-  // it gains only ~220 bytes for ~2.8 s CPU — the worst remaining
-  // byte-per-CPU; dropping it funds the multi-distance parses).
+  // v10: the second iteration runs on the parsed brute streams except i002
+  // and i004. i004 (v9: under the multi-distance parse it gains only
+  // ~220 bytes for ~2.8 s CPU — the worst remaining byte-per-CPU; dropping
+  // it funds the multi-distance parses). i002's iterate was RESTORED and
+  // then REVERTED in v10: under SHORT_STEPS=8 it gains 250 bytes, but the
+  // full-program parse premium is ~4.9 s CPU while the palette-screen
+  // savings fund only ~1.5 s — the package totals ~52.4 s CPU, over the
+  // ~48 s budget, and no other funding (i003 chain 192, i006 chain 256,
+  // cheaper 2nd passes) closes the gap without eating the gain. i002
+  // iterate stays a v11 lever if cheaper funding is found. i007's iterate
+  // stays out (285–347 bytes for ~7.1 s CPU — the worst deal left).
   const iterate = !skipParse && optChoice === 'brute' && id !== 'i002' && id !== 'i004';
   // Longer hash chains on i004 and i006: measured −185/−202 bytes. i002
   // and i003 dropped from the 384 list in v8 (their single-pass / two-pass
@@ -728,7 +756,11 @@ const SHORT_DIST = 512;
 // (i002 −30, i003 −140, i004 −44, i006 −73, i007 −96, i008 −21 bytes vs
 // uncapped multi, at equal-or-lower CPU) and 8 ties 16 on i006 (−2,922 vs
 // −2,933), so 16 is the single global value — no per-instance tuning.
-const SHORT_STEPS = 16;
+// (v10: 8 beats 16 on the shipped configs — i002 −22, i003 −80,
+// i004 −46, i007 −62 on iterate, i008 −19; only i006 iterate is +11
+// worse — so 8 is the new single global value. SHORT_STEPS=4 loses
+// on i003/i004/i006 and only wins on i002 iterate, so 8 stands.)
+const SHORT_STEPS = 8;
 
 function optHash(data, i) {
   return ((data[i] * 31 + data[i + 1]) * 31 + data[i + 2]) & (OPT_HASH_SIZE - 1);

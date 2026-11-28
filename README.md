@@ -24,11 +24,14 @@ Per image, in order:
 4. **Filters**: for each form, every row is tried under fixed filters 0–4 and
    brute force (each filter's real deflate cost for the row, with the
    previous 32 KiB as dictionary — one pass yields both the best and the
-   runner-up per-row stream). Palette forms also try a minimum-signed-sum
-   heuristic, a fewest-distinct-byte-pairs heuristic and an
-   estimated-entropy heuristic; on non-palette forms those three never won
-   a screen, so they are skipped (saves ~2.2 s CPU for zero bytes), as is
-   the runner-up stream's level-6 deflate.
+   runner-up per-row stream). The minimum-signed-sum, fewest-distinct-
+   byte-pairs and estimated-entropy heuristics were tried in earlier
+   versions and dropped: on non-palette forms they never won a screen
+   (v8, saves ~2.2 s CPU for zero bytes), and on palette forms they never
+   won a screen either and never reached the level-9 round (v10, saves
+   ~1.5 s CPU for zero bytes) — the brute filter, which prices each row
+   by real deflate cost, dominates them. The runner-up stream's level-6
+   deflate is skipped the same way.
 5. **Deflate, three ways, keep the smallest**: every (form, filter) is
    screened at zlib level 6; the level-9 re-deflate round is pruned — when
    the optimal parse will run on brute data only the best screened
@@ -45,14 +48,17 @@ Per image, in order:
    scaled-down frequencies). The parse is skipped on palette forms (on
    the practice set every palette parse lost bytes); on a parsed brute
    stream it runs a second iteration with the refined Huffman tables as
-   the cost model (except i002, where the refinement gains only 185
-   bytes for ~4.2 s CPU, and i004, where under the multi-distance parse
-   it gains only ~200 bytes for ~2.9 s CPU). The parse is
+   the cost model (except i002, where the refinement gains 250 bytes for
+   ~4.9 s CPU in the full program — measured in v10 and not shipped — and
+   i004, where under the multi-distance parse it gains only ~200 bytes
+   for ~2.9 s CPU). The parse is
    multi-distance: besides the longest match it also tries the longest
    match within distance 512 (which is what zlib level 9 was beating the
    single-distance parse on), with the short match tracked only over the
-   first 16 chain steps — this wins on every parsed stream, brute or
-   fixed-filter alike. A fixed-filter, non-palette stream gets its own
+   first 8 chain steps — v10 found 8 beats 16 on the shipped configs
+   (i002 −22, i003 −80, i004 −46, i007 −62 on iterate, i008 −19; only
+   i006 iterate is +11 worse), so 8 is the single global value. A
+   fixed-filter, non-palette stream gets its own
    parse instead: multi-distance on the whole stream as one block,
    single pass, chain 384 — this is what finally wins i007's filter-0
    stream (−679 bytes vs level 9 in v8, a further −197 in v9). The
@@ -67,8 +73,11 @@ environment, no randomness — so two runs write byte-identical output.
 ## Measured (direct runs + the kit's sealed scorer, practice set; `grade-local`
 times out on the throttled dev VM, so the scorer was run directly as v3/v4 did)
 
-- **Score 729,319** (v8: 723,048; v7: 722,660; v6: 722,366; v5: 722,013; v4: 721,873; v3: 719,535; v2: 717,828; baseline fixed-paeth 1.0.0: 420,399 on the
-  same set) — v9 extends v8's multi-distance parse from the fixed-filter
+- **Score 729,575** (v10: 729,575; v9: 729,319; v8: 723,048; v7: 722,660; v6: 722,366; v5: 722,013; v4: 721,873; v3: 719,535; v2: 717,828; baseline fixed-paeth 1.0.0: 420,399 on the
+  same set) — v10 is a funding swap, not a new search: SHORT_STEPS 16→8
+  (−213 bytes on the shipped configs) plus dropping the palette
+  minsum/entropy screens (−1.5 s CPU for zero bytes on practice), for a
+  net −213 bytes at the same ~47 s CPU. v9 extends v8's multi-distance parse from the fixed-filter
   stream to the brute streams: the same short-distance story applies
   there, worth −808/−1,450/−1,654/−2,933/−356 bytes on
   i002/i003/i004/i006/i008 (SHORT_STEPS=16 — the short match is tracked
@@ -87,10 +96,20 @@ times out on the throttled dev VM, so the scorer was run directly as v3/v4 did)
   multi at SHORT_STEPS=16 on every instance where both were measured),
   uncapped short-match tracking (worse bytes and more CPU everywhere),
   and the i007 capped-32 iterate
-  (−387 bytes, ~15.1 s CPU total on i007 — too dear).
-- Per instance (points): i001 718.4, i002 729.8, i003 730.8, i004 734.4,
-  i005 742.3, i006 730.6, i007 711.0, i008 737.4 — all 8 answered, passed
-- Runtime ≈ 47.1 s of CPU per full set on the dev machine (v8: 47–48 s); the grading server's wall budget
+  (−387 bytes, ~15.1 s CPU total on i007 — too dear). v10 also measured
+  and rejected: restoring i002's iterate (−250 bytes but ~4.9 s CPU in
+  the full program — the package would total ~52.4 s CPU, over the
+  ~48 s budget), cheaper second passes (2nd-pass chain 64/128 keeps ~0%
+  of the iterate gain; 192 keeps ~half at ~3/4 of the cost), a 2nd pass
+  without multi (0 bytes kept, no CPU saved), SHORT_DIST 256/1024 (a
+  wash), i006 chain 384→256 (+157 bytes for ~1.0 s saved), i003 chain
+  256→192 (+136 for ~1.1 s), i006/i004 512 KiB blocks (worse), and the
+  i007 iterate at any chain (best −347 bytes for ~7.1 s CPU).
+- Per instance (points): i001 718.4, i002 729.9, i003 731.3, i004 734.7,
+  i005 742.3, i006 730.5, i007 711.7, i008 737.9 — all 8 answered, passed
+  = 1, every instance pixel-exact; lowest instance still i007.
+- Runtime ≈ 47.2 s of CPU per full set on the dev machine (v9: 47.1 s; two
+  runs: 47.22 s / 46.67 s); the grading server's wall budget
   is 60 s (v2 measured ≈ 24 s there)
 - Two executions reproduce byte for byte (determinism checked directly;
   the kit's own scorer confirms every instance pixel-exact)
