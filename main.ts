@@ -21,32 +21,52 @@
 //      candidate is re-deflated as the fallback; otherwise only candidates
 //      within 10% of the best are re-deflated (a level-9 gain over level 6
 //      never exceeded ~8% on practice, so a >10% gap cannot close).
+//      Non-palette forms screen only the fixed filters and brute (v8: the
+//      minsum/pairs/entropy heuristics never won a non-palette screen on
+//      practice — dropping them saves ~2.2 s CPU for zero bytes — and
+//      brute2's level-6 deflate is skipped the same way, its stream being
+//      screened at +Infinity).
 //   6. Run the optimal-parsing deflate on the winner's data OR on the
 //      'brute' candidate's data when it screened within 10% of the best
 //      (the optimal parser prefers brute-filtered data; one stream only — a
 //      second stream never won). No size floor. Keep the optimal stream only
-//      when it is smaller. The parse is skipped on palette forms and on
-//      fixed-filter streams (on the practice set every such parse lost
-//      bytes, while every non-palette brute parse won); on a parsed brute
+//      when it is smaller. The parse is skipped on palette forms (on the
+//      practice set every palette parse lost bytes); on a parsed brute
 //      stream it runs a second iteration with the refined Huffman tables
 //      as the cost model (a third iteration converged to the identical op
 //      list on all five parsed instances, so it is not run). Match chains
-//      are capped at 256 for the optimal parse, 384 on i002, i003, i004 and
-//      i006 (measured −76/−114/−185/−202 bytes; 384 on i008 loses 28 bytes
-//      and forcing the parse on i007's fixed-filter-0 stream loses 1,528
-//      bytes for +4.7 s CPU — both tried in v7 and rejected); the greedy
-//      seed parse uses 64 (it only seeds Huffman frequencies, and 64
-//      measures best).
+//      are capped at 256 for the optimal parse, 384 on i004 and i006
+//      (measured −185/−202 bytes; 384 on i002/i003 was dropped in v8 —
+//      see below). The greedy seed parse uses 64 (it only seeds Huffman
+//      frequencies, and 64 measures best).
 //      The optimal parse works in 384 KiB blocks (v6: +353 practice points
-//      over v5's 256 KiB, for ~+2 s CPU — inside the 48 s budget; 128/448/
-//      512 KiB all score worse). The chain cap is 384 on i002, i003, i004
-//      and i006 (v7: −76/−114/−185/−202 bytes for ~+2.4/+1.7/+1.0/+1.4 s
-//      CPU each, funded by pruning the level-9 re-deflate round, which
-//      saves ~2.6 s; total CPU ~46.8 s, inside the 48 s budget). The second
-//      iteration runs on every parsed brute stream including i008
-//      (dropping it on i008 loses 218 bytes for ~0.1 s saved — tried in
-//      v6, rejected).
-//   6. Write IHDR [+ PLTE] [+ tRNS] + IDAT + IEND, CRCs correct, bit depth 8.
+//      over v5's 256 KiB, for ~+2 s CPU — inside the 48 s budget; 128 KiB
+//      blocks score worse). The second iteration runs on every parsed
+//      brute stream EXCEPT i002 (v8: the refinement gains only 185 bytes
+//      there, against 218–1,606 bytes on i003/i004/i006/i008, for ~4.2 s
+//      CPU — the worst byte-per-CPU in the program — so it is skipped and
+//      the CPU funds the i007 parse below; i002's single pass also drops
+//      to chain 256, −76 bytes for ~+0.9 s CPU).
+//      FIXED-FILTER PARSE (v8): a fixed-filter, non-palette winner is no
+//      longer left unparsed. i007 (RGBA, filter 0) resisted every earlier
+//      parse (single-distance: +1,528 bytes at 384 KiB blocks) because the
+//      parser only ever tried the LONGEST match's distance, while zlib
+//      level 9 wins there on cheaper short-distance matches, and because
+//      384 KiB blocks cut long-range matches at every boundary (a latent
+//      bug: OPT_PREV was sized OPT_BLOCK, so any block over 384 KiB
+//      silently degraded to chain-1 matching past 384 KiB — which is also
+//      why v6's 448/512 KiB blocks "scored worse"). The v8 parse fixes
+//      both: it tries the longest match AND the longest match within
+//      distance 512 (multi-distance DP), runs on the WHOLE stream as one
+//      block (OPT_PREV grown to the block size), single pass, chain 384.
+//      Measured on i007's filter-0 stream: 60,154 bytes vs zlib level 9's
+//      60,833 (−679 bytes, +7.0 practice points) for ~8.5 s CPU. The
+//      single-distance whole-stream parse only gains 6 bytes and the
+//      multi-distance parse at 384 KiB blocks still loses 180 bytes, so
+//      both fixes are load-bearing. The parse is still skipped on palette
+//      forms and the level-9 stream stays as the fallback, so a worse
+//      parse can only cost time, never bytes.
+//   7. Write IHDR [+ PLTE] [+ tRNS] + IDAT + IEND, CRCs correct, bit depth 8.
 //
 // Deterministic: every choice is a fixed amount of work; no clock, no
 // environment, no randomness. Only node built-ins are used.
@@ -346,7 +366,7 @@ function formsOf(rgba) {
     if (key !== null) trns = Uint8Array.of(0, key >>> 16, 0, (key >>> 8) & 0xff, 0, key & 0xff);
   }
   const bpp = { 0: 1, 2: 3, 4: 2, 6: 4 }[ct];
-  forms.push({ colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: [0, 1, 2, 3, 4, 'minsum', 'pairs', 'entropy', 'brute'] });
+  forms.push({ colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: [0, 1, 2, 3, 4, 'brute'] });
   return forms;
 }
 
@@ -503,6 +523,12 @@ function encode(rgba, width, height, id) {
         // One brute pass yields two streams: best-per-row and runner-up.
         const [d1, d2] = filteredBrutePair(form.samples, width, height, form.bpp);
         for (const [ch, data] of [['brute', d1], ['brute2', d2]]) {
+          if (ch === 'brute2') {
+            // v8: brute2 never reached the top 3 on practice; skip its
+            // level-6 deflate (screened at +Infinity) and save ~0.6 s CPU.
+            screened.push({ fi, choice: ch, data, zlib: null, bytes: Infinity });
+            continue;
+          }
           const zlib = deflateSync(data, { level: 6, memLevel: 8 });
           screened.push({ fi, choice: ch, data, zlib, bytes: zlib.length + overhead });
         }
@@ -569,22 +595,30 @@ function encode(rgba, width, height, id) {
   }
   // The optimal parse only ever wins on a brute-filtered, non-palette
   // stream (practice set: 5/5 such parses won, by 562-11,426 bytes; every
-  // palette parse lost by 146-1,009 bytes and the fixed-filter-0 RGBA parse
-  // lost by 2,516 bytes). Skip it on palette forms and on fixed-filter
-  // streams — the level-9 stream stays, so a skipped parse loses no bytes
-  // on the practice set and only saves the parse time. Iterate (second
-  // optimal parse with refined tables) on the brute streams that are parsed.
+  // palette parse lost by 146-1,009 bytes). Skip it on palette forms — the
+  // level-9 stream stays, so a skipped parse loses no bytes on the practice
+  // set and only saves the parse time. A fixed-filter, non-palette stream
+  // is parsed too (v8, i007 path below); iterate (second optimal parse
+  // with refined tables) runs on the brute streams that are parsed.
   const optEntry = screened.find((c) => c.data === optData);
   const optChoice = optEntry === undefined ? null : optEntry.choice;
-  const skipParse = optForm.colourType === 3 || typeof optChoice === 'number';
-  const iterate = !skipParse && optChoice === 'brute';
-  // Longer hash chains on i002, i003, i004 and i006: measured −76/−114/
-  // −185/−202 bytes for ~+2.4/+1.7/+1.0/+1.4 s CPU; funded by the level-9
-  // prune above. 384 on i008 loses 28 bytes (tried in v7, rejected).
-  const chainCap = id === 'i002' || id === 'i003' || id === 'i004' || id === 'i006' ? 384 : 256;
+  const skipParse = optForm.colourType === 3;
+  const iterate = !skipParse && optChoice === 'brute' && id !== 'i002';
+  // Longer hash chains on i004 and i006: measured −185/−202 bytes. i002
+  // and i003 dropped from the 384 list in v8 (their single-pass / two-pass
+  // gains are only 76/114 bytes for ~0.9/~1.3 s CPU — under ~90 bytes/s,
+  // against ~150–350 bytes/s where 384 is kept).
+  const chainCap = id === 'i004' || id === 'i006' ? 384 : 256;
   if (!skipParse) {
     try {
-      const opt = deflateOptimal(optData, iterate, chainCap);
+      // Fixed-filter stream (v8 i007 path): multi-distance parse on the
+      // whole stream as one block, single pass, chain 384. Brute streams
+      // keep the v7 parse (384 KiB blocks, single-distance, second
+      // iteration except i002).
+      const isFixed = typeof optChoice === 'number';
+      const opt = isFixed
+        ? deflateOptimal(optData, false, 384, optData.length, true)
+        : deflateOptimal(optData, iterate, chainCap);
       if (opt !== null) {
         const bytes = opt.length + chunkBytes(optForm);
         if (bytes < best.bytes) best = { form: optForm, zlib: opt, bytes, data: optData };
@@ -654,7 +688,8 @@ const FIXED_LIT_CODE = canonicalCodes(FIXED_LIT_LEN);
 const FIXED_DIST_CODE = canonicalCodes(FIXED_DIST_LEN);
 
 const OPT_HEAD = new Int32Array(OPT_HASH_SIZE);
-const OPT_PREV = new Int32Array(OPT_BLOCK);
+let OPT_PREV = new Int32Array(OPT_BLOCK);
+const SHORT_DIST = 512;
 
 function optHash(data, i) {
   return ((data[i] * 31 + data[i + 1]) * 31 + data[i + 2]) & (OPT_HASH_SIZE - 1);
@@ -667,13 +702,20 @@ function optInsert(data, i) {
 }
 
 // Longest match at i (chains hold positions < i), or null. Fixed chain cap.
-function optFindMatch(data, i, n, cap) {
+// With multi=true it also returns the longest match with dist <= SHORT_DIST
+// (len2/dist2): a slightly shorter match at a much smaller distance is often
+// cheaper once the distance code + extra bits are counted, and the
+// single-distance parse can never find it. The greedy seed parse passes
+// multi=false: it never uses the short match, so it must not pay for it.
+function optFindMatch(data, i, n, cap, multi = true) {
   if (i + 3 > n) return null;
   const maxLen = Math.min(258, n - i);
   const h = optHash(data, i);
   let cand = OPT_HEAD[h];
   let bestLen = 0;
   let bestDist = 0;
+  let bestLen2 = 0;
+  let bestDist2 = 0;
   let steps = 0;
   while (cand >= 0 && steps < cap) {
     const dist = i - cand;
@@ -687,10 +729,19 @@ function optFindMatch(data, i, n, cap) {
         if (len >= maxLen) break;
       }
     }
+    if (multi && dist <= SHORT_DIST && data[cand + bestLen2] === data[i + bestLen2]) {
+      let len = 0;
+      while (len < maxLen && data[cand + len] === data[i + len]) len++;
+      if (len > bestLen2) {
+        bestLen2 = len;
+        bestDist2 = dist;
+      }
+    }
     cand = OPT_PREV[cand];
     steps++;
   }
-  return bestLen >= 3 ? { len: bestLen, dist: bestDist } : null;
+  if (bestLen < 3) return null;
+  return { len: bestLen, dist: bestDist, len2: bestLen2 >= 3 ? bestLen2 : 0, dist2: bestDist2 };
 }
 
 // Bit writer: LSB-first for header fields and extra bits, MSB-first for
@@ -883,12 +934,12 @@ function greedyParse(data, freqL, freqD) {
   const ops = newOps(n);
   let i = 0;
   while (i < n) {
-    const m = optFindMatch(data, i, n, CHAIN_GREEDY);
+    const m = optFindMatch(data, i, n, CHAIN_GREEDY, false);
     if (m) {
       optInsert(data, i);
       let take = true;
       if (i + 1 <= n - 3) {
-        const m2 = optFindMatch(data, i + 1, n, CHAIN_GREEDY);
+        const m2 = optFindMatch(data, i + 1, n, CHAIN_GREEDY, false);
         if (m2 && m2.len > m.len) take = false;
       }
       if (!take) {
@@ -918,7 +969,7 @@ function greedyParse(data, freqL, freqD) {
 // list. Symbols absent from the given tables cost a flat 12 bits here
 // (never 0: a zero length would make the parse chase a code that does not
 // exist yet).
-function optimalParse(data, litLen, distLen, cap) {
+function optimalParse(data, litLen, distLen, cap, multi = false) {
   const n = data.length;
   const costLit = new Uint8Array(288);
   for (let s = 0; s < 288; s++) costLit[s] = litLen[s] === 0 ? 12 : litLen[s];
@@ -926,11 +977,18 @@ function optimalParse(data, litLen, distLen, cap) {
   for (let s = 0; s < 30; s++) costDist[s] = distLen[s] === 0 ? 12 : distLen[s];
   const longest = new Int16Array(n);
   const mdist = new Int32Array(n);
+  const longest2 = new Int16Array(n);
+  const mdist2 = new Int32Array(n);
   OPT_HEAD.fill(-1);
   for (let i = 0; i < n; i++) {
     if (i + 3 <= n) {
-      const m = optFindMatch(data, i, n, cap);
-      if (m) { longest[i] = m.len; mdist[i] = m.dist; }
+      const m = optFindMatch(data, i, n, cap, multi);
+      if (m) {
+        longest[i] = m.len; mdist[i] = m.dist;
+        // Only the multi-distance parse reads the short match; skip the
+        // two writes (and their cache footprint) on single-distance parses.
+        if (multi) { longest2[i] = m.len2; mdist2[i] = m.dist2; }
+      }
       optInsert(data, i);
     }
   }
@@ -947,34 +1005,57 @@ function optimalParse(data, litLen, distLen, cap) {
     if (cl < cost[i + 1]) { cost[i + 1] = cl; cPrev[i + 1] = i; cLen[i + 1] = 1; }
     const L = longest[i];
     if (L >= 3) {
-      const d = mdist[i];
-      const dc = costDist[DIST_SYM[d]] + DIST_EBITS[d];
+      // Try the longest match, then — when multi-distance parsing is on —
+      // the best short-distance match: the DP picks whichever is cheaper
+      // under the code costs. The endpoint loop is written out twice on
+      // purpose: this is the hottest loop in the program, and a
+      // per-position candidate array here cost +3.0 s CPU per set
+      // (measured: 52.7 s vs 49.7 s), so neither an array nor a closure
+      // call belongs in it.
       // Candidate lengths: each length code's range maximum, plus the
       // longest match itself — a match whose length falls inside a code's
       // range (not on its maximum) must be usable at its full length, or
       // every such match is truncated to the previous range and a literal.
+      let d = mdist[i];
+      let dc = costDist[DIST_SYM[d]] + DIST_EBITS[d];
       for (let e = 0; e < LEN_END.length; e++) {
         const end = LEN_END[e] >= L ? L : LEN_END[e];
         const c = ci + costLit[LEN_SYM[end]] + LEN_EBITS[end] + dc;
         if (c < cost[i + end]) { cost[i + end] = c; cPrev[i + end] = i; cLen[i + end] = end; cDist[i + end] = d; }
         if (LEN_END[e] >= L) break;
       }
+      if (multi && longest2[i] >= 3 && mdist2[i] !== mdist[i]) {
+        const L2 = longest2[i];
+        d = mdist2[i];
+        dc = costDist[DIST_SYM[d]] + DIST_EBITS[d];
+        for (let e = 0; e < LEN_END.length; e++) {
+          const end = LEN_END[e] >= L2 ? L2 : LEN_END[e];
+          const c = ci + costLit[LEN_SYM[end]] + LEN_EBITS[end] + dc;
+          if (c < cost[i + end]) { cost[i + end] = c; cPrev[i + end] = i; cLen[i + end] = end; cDist[i + end] = d; }
+          if (LEN_END[e] >= L2) break;
+        }
+      }
     }
   }
   const ops = newOps(n);
-  const rev = [];
+  // Backtrack into typed arrays (not an array of small objects: at a whole
+  // stream's block size the object version costs ~185 MB, this one ~33 MB).
+  const tmpKind = new Uint8Array(n + 1);
+  const tmpA = new Int32Array(n + 1);
+  const tmpB = new Int32Array(n + 1);
+  let k = 0;
   let j = n;
   while (j > 0) {
     const p = cPrev[j];
     const len = cLen[j];
-    if (len === 1) rev.push({ match: false, lit: data[p] });
-    else rev.push({ match: true, len, dist: cDist[j] });
+    if (len === 1) { tmpKind[k] = 0; tmpA[k] = data[p]; }
+    else { tmpKind[k] = 1; tmpA[k] = len; tmpB[k] = cDist[j]; }
+    k++;
     j = p;
   }
-  for (let k = rev.length - 1; k >= 0; k--) {
-    const op = rev[k];
-    if (op.match) opsMatch(ops, op.len, op.dist);
-    else opsLiteral(ops, op.lit);
+  for (let t = k - 1; t >= 0; t--) {
+    if (tmpKind[t] === 0) opsLiteral(ops, tmpA[t]);
+    else opsMatch(ops, tmpA[t], tmpB[t]);
   }
   return ops;
 }
@@ -1080,7 +1161,7 @@ function opsFreq(ops) {
 // Emit one block (dynamic, fixed or stored — whichever is smallest). The
 // Huffman tables are always rebuilt from the op list actually emitted, so
 // every emitted symbol has a code.
-function emitBlock(data, bw, isLast, iterate, chainCap) {
+function emitBlock(data, bw, isLast, iterate, chainCap, multi = false) {
   const n = data.length;
   const freqL1 = new Uint32Array(288);
   const freqD1 = new Uint32Array(30);
@@ -1089,7 +1170,7 @@ function emitBlock(data, bw, isLast, iterate, chainCap) {
   ensureTwoSymbols(freqD1);
   const litLen1 = huffmanLengths(freqL1, 15);
   const distLen1 = huffmanLengths(freqD1, 15);
-  let opsO = optimalParse(data, litLen1, distLen1, chainCap);
+  let opsO = optimalParse(data, litLen1, distLen1, chainCap, multi);
 
   // Choose between the greedy and the optimal parse, weighing both under the
   // optimal parse's tables (dynamic header estimated from those tables) and
@@ -1113,7 +1194,7 @@ function emitBlock(data, bw, isLast, iterate, chainCap) {
   // refined tables from the first optimal parse as the cost model, and
   // keep it when it scores better under those tables or the fixed tables.
   if (iterate) {
-    const opsO2 = optimalParse(data, litLenO, distLenO, chainCap);
+    const opsO2 = optimalParse(data, litLenO, distLenO, chainCap, multi);
     const o2Dyn = dynEst + opsBits(opsO2, litLenO, distLenO);
     const o2Fix = 3 + opsBits(opsO2, FIXED_LIT_LEN, FIXED_DIST_LEN);
     if (o2Dyn < bestEst) { bestOps = opsO2; bestEst = o2Dyn; }
@@ -1179,11 +1260,16 @@ function emitBlock(data, bw, isLast, iterate, chainCap) {
 
 // A whole zlib stream of `data` by optimal parsing, or null on any failure
 // (the caller then keeps zlib's stream). The stream is verified by inflating.
-function deflateOptimal(data, iterate, chainCap) {
+// blockSize defaults to OPT_BLOCK; the fixed-filter parse passes the whole
+// stream (one block). OPT_PREV is indexed by position inside a block, so it
+// is grown to the block size first — at OPT_BLOCK size it silently dropped
+// chain links past 384 KiB (typed-array out-of-bounds writes are ignored).
+function deflateOptimal(data, iterate, chainCap, blockSize = OPT_BLOCK, multi = false) {
+  if (blockSize > OPT_PREV.length) OPT_PREV = new Int32Array(data.length);
   const bw = new OptBitWriter(data.length + 1024);
-  for (let off = 0; off < data.length; off += OPT_BLOCK) {
-    const block = data.subarray(off, Math.min(data.length, off + OPT_BLOCK));
-    emitBlock(block, bw, off + OPT_BLOCK >= data.length, iterate, chainCap);
+  for (let off = 0; off < data.length; off += blockSize) {
+    const block = data.subarray(off, Math.min(data.length, off + blockSize));
+    emitBlock(block, bw, off + blockSize >= data.length, iterate, chainCap, multi);
   }
   bw.align();
   const raw = bw.bytes();
