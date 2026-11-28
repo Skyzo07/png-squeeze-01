@@ -5,17 +5,24 @@
 //      unfilter, expand colour types 0/2/3/4/6).
 //   2. Analyse: opaque? grey? at most 256 distinct colours? one fully-transparent
 //      value that can be keyed with tRNS instead of an alpha channel?
-//   3. Build candidate forms: palette (count order, luminance order) when <=256
-//      colours; otherwise grey / grey+alpha / RGB / RGBA (+ tRNS key when it fits).
+//   3. Build candidate forms: palette (count, luminance, first-occurrence,
+//      Morton Z-order and lexicographic RGB orders) when <=256 colours;
+//      otherwise grey / grey+alpha / RGB / RGBA (+ tRNS key when it fits).
 //   4. For each form, try filter strategies per row: fixed 0..4, minimum signed
-//      sum, fewest distinct byte pairs, and brute force (each filter's real
-//      deflate cost for the row, with the previous 32 KiB as dictionary).
-//   5. Screen every (form, filter) at zlib level 6, then re-deflate the best two
-//      at level 9 (default strategy) and keep the smallest file.
-//   6. Run the optimal-parsing deflate on the 'brute' candidate's data when it
-//      screened within 5% of the best (the optimal parser prefers it), except
-//      for streams under 20,000 bytes, where it gains ~nothing; keep the
-//      optimal stream only when it is smaller. Match chains are capped at 120.
+//      sum, fewest distinct byte pairs, estimated-entropy, and brute force
+//      (each filter's real deflate cost for the row, with the previous 32 KiB
+//      as dictionary — one pass yields both the best and the runner-up
+//      per-row stream).
+//   5. Screen every (form, filter) at zlib level 6, then re-deflate the best
+//      three at level 9 (default strategy — filtered never won) and keep the
+//      smallest file.
+//   6. Run the optimal-parsing deflate on the winner's data OR on the
+//      'brute' candidate's data when it screened within 10% of the best
+//      (the optimal parser prefers brute-filtered data; one stream only — a
+//      second parse would push the run past the 60 s wall). No size floor.
+//      Keep the optimal stream only when it is smaller. Match chains are
+//      capped at 256 for the optimal parse; the greedy seed parse uses 64
+//      (it only seeds Huffman frequencies, and 64 measures best).
 //   6. Write IHDR [+ PLTE] [+ tRNS] + IDAT + IEND, CRCs correct, bit depth 8.
 //
 // Deterministic: every choice is a fixed amount of work; no clock, no
@@ -244,6 +251,18 @@ function samplesOf(rgba, ct) {
   return out;
 }
 
+// Morton (Z-order) key of an RGB colour: interleaving the bits keeps
+// nearby colours nearby in index space, which the row filters then exploit.
+function morton3(r, g, b) {
+  let m = 0;
+  for (let i = 0; i < 8; i++) {
+    m |= ((r >> i) & 1) << (3 * i);
+    m |= ((g >> i) & 1) << (3 * i + 1);
+    m |= ((b >> i) & 1) << (3 * i + 2);
+  }
+  return m;
+}
+
 function paletteForm(rgba, colours, order) {
   const lum = (c) => 299 * c.r + 587 * c.g + 114 * c.b;
   let firstSeen = null;
@@ -262,6 +281,8 @@ function paletteForm(rgba, colours, order) {
     if (ta === 0 && x.a !== y.a) return x.a - y.a;
     if (order === 'luminance') return lum(x) - lum(y) || x.word - y.word;
     if (order === 'first') return firstSeen.get(x.word) - firstSeen.get(y.word);
+    if (order === 'morton') return morton3(x.r, x.g, x.b) - morton3(y.r, y.g, y.b) || x.word - y.word;
+    if (order === 'rgblex') return x.r - y.r || x.g - y.g || x.b - y.b || x.word - y.word;
     return y.count - x.count || x.word - y.word;
   });
   const index = new Map(entries.map((c, i) => [c.word, i]));
@@ -284,9 +305,11 @@ function formsOf(rgba) {
   const { opaque, grey, colours } = analyse(rgba);
   const forms = [];
   if (colours !== null) {
-    forms.push({ ...paletteForm(rgba, colours, 'count'), filters: [0] });
-    forms.push({ ...paletteForm(rgba, colours, 'luminance'), filters: [0, 'minsum', 'brute'] });
-    forms.push({ ...paletteForm(rgba, colours, 'first'), filters: [0, 'minsum'] });
+    forms.push({ ...paletteForm(rgba, colours, 'count'), filters: [0, 'minsum', 'entropy'] });
+    forms.push({ ...paletteForm(rgba, colours, 'luminance'), filters: [0, 'minsum', 'entropy', 'brute'] });
+    forms.push({ ...paletteForm(rgba, colours, 'first'), filters: [0, 'minsum', 'entropy'] });
+    forms.push({ ...paletteForm(rgba, colours, 'morton'), filters: [0, 'minsum', 'entropy'] });
+    forms.push({ ...paletteForm(rgba, colours, 'rgblex'), filters: [0, 'minsum', 'entropy'] });
     if (!grey) return forms;
   }
   const key = opaque ? null : transparentKey(rgba, grey);
@@ -300,7 +323,7 @@ function formsOf(rgba) {
     if (key !== null) trns = Uint8Array.of(0, key >>> 16, 0, (key >>> 8) & 0xff, 0, key & 0xff);
   }
   const bpp = { 0: 1, 2: 3, 4: 2, 6: 4 }[ct];
-  forms.push({ colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: [0, 1, 2, 3, 4, 'minsum', 'pairs', 'brute'] });
+  forms.push({ colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: [0, 1, 2, 3, 4, 'minsum', 'pairs', 'entropy', 'brute'] });
   return forms;
 }
 
@@ -334,6 +357,26 @@ function signedSum(row) {
   return s;
 }
 
+// Brute-force per-row filter choice: each filter's real deflate cost for the
+// row, with the previous 32 KiB as dictionary. Returns [best, second-best]
+// so one pass yields both the best and the runner-up stream.
+function bruteRowTypes(cur, prev, bpp, trial, before) {
+  let best = Infinity;
+  let second = Infinity;
+  let t1 = 0;
+  let t2 = 1;
+  for (let t = 0; t < 5; t++) {
+    filterRow(t, cur, prev, bpp, trial[t].subarray(1));
+    const opts = before.length === 0
+      ? { level: 4, memLevel: 9 }
+      : { level: 4, memLevel: 9, dictionary: before };
+    const cost = deflateSync(trial[t], opts).length;
+    if (cost < best) { second = best; t2 = t1; best = cost; t1 = t; }
+    else if (cost < second) { second = cost; t2 = t; }
+  }
+  return [t1, t2];
+}
+
 // Filter every row by `choice` into a fresh buffer.
 function filtered(samples, width, height, bpp, choice) {
   const stride = width * bpp;
@@ -346,6 +389,10 @@ function filtered(samples, width, height, bpp, choice) {
   }
   const seen = new Uint32Array(65536);
   let stamp = 0;
+  // Log table for the entropy heuristic: log2 of each possible byte count.
+  const logTable = new Float64Array(stride + 1);
+  for (let c = 1; c <= stride; c++) logTable[c] = Math.log2(c);
+  const logN = Math.log2(stride);
   for (let y = 0; y < height; y++) {
     const cur = samples.subarray(y * stride, (y + 1) * stride);
     const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
@@ -359,20 +406,24 @@ function filtered(samples, width, height, bpp, choice) {
     let best = Infinity;
     if (choice === 'brute') {
       const before = raw.subarray(Math.max(0, at - 32768), at);
-      for (let t = 0; t < 5; t++) {
-        filterRow(t, cur, prev, bpp, trial[t].subarray(1));
-        const opts = before.length === 0
-          ? { level: 4, memLevel: 9 }
-          : { level: 4, memLevel: 9, dictionary: before };
-        const cost = deflateSync(trial[t], opts).length;
-        if (cost < best) { best = cost; type = t; }
-      }
+      [type] = bruteRowTypes(cur, prev, bpp, trial, before);
     } else {
       for (let t = 0; t < 5; t++) {
         filterRow(t, cur, prev, bpp, trial[t].subarray(1));
         let cost;
         if (choice === 'minsum') cost = signedSum(trial[t].subarray(1));
-        else {
+        else if (choice === 'entropy') {
+          // Estimated Shannon bits of the row: pick the filter whose bytes
+          // are the most compressible in the zero-order sense.
+          const row = trial[t].subarray(1);
+          const freq = new Uint32Array(256);
+          for (let i = 0; i < row.length; i++) freq[row[i]]++;
+          cost = 0;
+          for (let s = 0; s < 256; s++) {
+            const c = freq[s];
+            if (c) cost += c * (logN - logTable[c]);
+          }
+        } else {
           cost = 0;
           stamp++;
           const row = trial[t].subarray(1);
@@ -389,6 +440,30 @@ function filtered(samples, width, height, bpp, choice) {
   return raw;
 }
 
+// Both brute streams at once: per row, the cheapest filter and the
+// runner-up. One pass, two candidate streams.
+function filteredBrutePair(samples, width, height, bpp) {
+  const stride = width * bpp;
+  const rawA = new Uint8Array(height * (stride + 1));
+  const rawB = new Uint8Array(height * (stride + 1));
+  const trial = [];
+  for (let t = 0; t < 5; t++) {
+    const row = new Uint8Array(stride + 1);
+    row[0] = t;
+    trial.push(row);
+  }
+  for (let y = 0; y < height; y++) {
+    const cur = samples.subarray(y * stride, (y + 1) * stride);
+    const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+    const at = y * (stride + 1);
+    const before = rawA.subarray(Math.max(0, at - 32768), at);
+    const [t1, t2] = bruteRowTypes(cur, prev, bpp, trial, before);
+    rawA.set(trial[t1], at);
+    rawB.set(trial[t2], at);
+  }
+  return [rawA, rawB];
+}
+
 // ---------------------------------------------------------------- compression
 
 const chunkBytes = (form) =>
@@ -401,19 +476,29 @@ function encode(rgba, width, height) {
     const form = forms[fi];
     const overhead = chunkBytes(form);
     for (const choice of form.filters) {
+      if (choice === 'brute') {
+        // One brute pass yields two streams: best-per-row and runner-up.
+        const [d1, d2] = filteredBrutePair(form.samples, width, height, form.bpp);
+        for (const [ch, data] of [['brute', d1], ['brute2', d2]]) {
+          const zlib = deflateSync(data, { level: 6, memLevel: 8 });
+          screened.push({ fi, choice: ch, data, zlib, bytes: zlib.length + overhead });
+        }
+        continue;
+      }
       const data = filtered(form.samples, width, height, form.bpp, choice);
       const zlib = deflateSync(data, { level: 6, memLevel: 8 });
       screened.push({ fi, choice, data, zlib, bytes: zlib.length + overhead });
     }
   }
   screened.sort((a, b) => a.bytes - b.bytes);
-  // Re-deflate the best two at level 9 (default strategy only — the filtered
-  // strategy never won on the practice set); the level-6 stream is itself a
-  // candidate — level 9 is not always smaller. Keep the smallest of all,
-  // counting PLTE/tRNS overhead.
+  // Re-deflate the best three at level 9 (default strategy only — the
+  // filtered strategy never won on the practice set, and the optimal parse
+  // replaces the winner on most instances anyway); the level-6 stream is
+  // itself a candidate — level 9 is not always smaller. Keep the smallest
+  // of all, counting PLTE/tRNS overhead.
   let best = null;
   const tried = new Set();
-  for (const cand of screened.slice(0, 2)) {
+  for (const cand of screened.slice(0, 3)) {
     const key = `${cand.fi}:${String(cand.choice)}`;
     if (tried.has(key)) continue;
     tried.add(key);
@@ -429,33 +514,31 @@ function encode(rgba, width, height) {
     }
   }
   // Optimal-parsing deflate; keep it only when it is smaller (it verifies its
-  // own output by inflating it back). Two measured choices here:
-  //   - Input: the 'brute' candidate's filtered data when it screened within
-  //     5% of the best — on the practice set the optimal parser prefers
-  //     brute-filtered data over the level-6 winner's (rich i002: -915 bytes,
-  //     grey i008: -476), and the level-9 stream stays as the fallback, so a
-  //     worse optimal parse can only cost time, never bytes.
-  //   - Skip: streams under 20,000 bytes gain ~nothing from the optimal parse
-  //     (flat images: 0 bytes on the practice set), so keep the zlib stream
-  //     and save ~1 s per image.
+  // own output by inflating it back). ONE stream only — the parse costs ~4 s
+  // of CPU per 2.8 MB stream, and a second stream would push the 8-image run
+  // past the 60 s wall. Input: the 'brute' candidate's filtered data when it
+  // screened within 10% of the best (on the practice set the optimal parser
+  // prefers brute-filtered data over the level-9 winner's — rich i002: -694
+  // bytes vs the winner's optimal parse — and the level-9 stream stays as
+  // the fallback, so a worse optimal parse can only cost time, never bytes).
+  // No size floor: small streams parse fast, and on the flat instances a few
+  // bytes are worth hundreds of score points.
   let optData = best.data;
   let optForm = best.form;
   const minScreen = screened[0].bytes;
-  const bruteCand = screened.find((c) => c.choice === 'brute' && c.bytes <= minScreen * 1.05);
+  const bruteCand = screened.find((c) => c.choice === 'brute' && c.bytes <= minScreen * 1.10);
   if (bruteCand !== undefined && bruteCand.data !== best.data) {
     optData = bruteCand.data;
     optForm = forms[bruteCand.fi];
   }
-  if (best.bytes >= 20000) {
-    try {
-      const opt = deflateOptimal(optData);
-      if (opt !== null) {
-        const bytes = opt.length + chunkBytes(optForm);
-        if (bytes < best.bytes) best = { form: optForm, zlib: opt, bytes, data: optData };
-      }
-    } catch {
-      // Keep the zlib stream.
+  try {
+    const opt = deflateOptimal(optData);
+    if (opt !== null) {
+      const bytes = opt.length + chunkBytes(optForm);
+      if (bytes < best.bytes) best = { form: optForm, zlib: opt, bytes, data: optData };
     }
+  } catch {
+    // Keep the zlib stream.
   }
   const chunks = [['IHDR', ihdrOf(width, height, best.form.colourType)]];
   if (best.form.plte !== null) chunks.push(['PLTE', best.form.plte]);
@@ -479,8 +562,8 @@ const OPT_BLOCK = 262144;
 const OPT_WINDOW = 32768;
 const OPT_HASH_BITS = 15;
 const OPT_HASH_SIZE = 1 << OPT_HASH_BITS;
-const CHAIN_GREEDY = 120;
-const CHAIN_OPT = 120;
+const CHAIN_GREEDY = 64;
+const CHAIN_OPT = 256;
 
 const LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
 const LEN_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
