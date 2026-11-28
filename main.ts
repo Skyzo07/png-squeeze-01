@@ -165,6 +165,29 @@
 //      128. Chain trims that fund the rest: i002/i003/i006/i008 parse at
 //      chain 256 (+136/+57/+157/+23 B for -1.3/-0.9/-1.1/-0.8 s); i004
 //      parses at chain 512 (-111 B for ~+0.3 s, the only spend).
+//      (v14: the v13 headroom (~2 s) is spent on the best bytes-per-CPU
+//      item, funded by one more screen trim — practice 747,128 (v13:
+//      746,588), CPU 45.1/44.4 s. Spend: i007 iterates at chain 1024
+//      (-417 B, ~+0.6-1.3 s). Funding: fixed filters 1/2/4 are dropped
+//      from the non-palette screen (filter 0 + brute only; byte-identical
+//      on all 8 — no fixed filter other than 0 ever wins a screen or an
+//      L9 round, and filter 0/brute is always the screen minimum;
+//      ~-0.9 s). NOT shipped on CPU grounds: i006 chain 384 (-157 B,
+//      ~+0.6 s) and i008 chain 384 (-23 B, ~+0.7 s in-program) — the
+//      config with both (candidate C) ran 44.4/47.8/48.5 s, over the 48 s
+//      gate on the third run; the config with i006 only (candidate B)
+//      ran 47.2/47.8 s. REJECTED in v14: brute-row trials pruned to the
+//      top-2 by distinct-pairs (bytes +2,273 B — i008 +839, i004 +661 —
+//      AND CPU +1.0 s: the worse brute streams parse slower); brute
+//      row-cost deflate at level 1 instead of 4 (bytes +2,821 B on the
+//      five brute-parsed instances, CPU unchanged — the level-4 ranking
+//      IS the brute stream quality); 384 KiB blocks on i006/i004
+//      (+547/+227 B for ~-0.4/-0.1 s — bytes bought with CPU, wrong
+//      direction); i002 chain 384/512, i003 chain 384, i004 chain 768/
+//      1024 — all measured, all left unfunded by the 48 s gate. CPU
+//      varies run to run by ~±2 s on this VM (broad-based parse
+//      slowdown, machine-level), so v14 ships the config with ~3 s of
+//      margin, not the fastest-bytes one. See measure-v14/V14-NOTES.md.)
 //      REJECTED in v13: prev-match lower bound for the chain walk (bytes
 //      WORSE on all 8, +674..+1,253 B — the extension keeps a longer
 //      distance for a tied length, and the walk runs ~2x slower, likely a
@@ -507,7 +530,17 @@ function formsOf(rgba) {
   // set it is never the screen winner, never top 3, never within 10% of
   // the best (worst case i004: +12% behind; i007: +70%) — its level-6
   // deflate and row filtering are pure overhead (~0.2 s CPU).
-  forms.push({ colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: [0, 1, 2, 4, 'brute'] });
+  // v14: fixed filters 1/2/4 dropped from the non-palette screen (filter 0
+  // + brute only). On practice no fixed filter other than 0 ever wins a
+  // screen or a level-9 round (L9 winners are always filter 0 or brute;
+  // filter 4 is 2nd on i003/i006 at +0.2-0.7% but never wins, and the L9
+  // round on parsed instances is pruned to the top 1 anyway, while i007's
+  // L9 set is filter 0 alone), and filter 0/brute is always the screen
+  // minimum — so minScreen, bruteCand and the L9 winner are unchanged on
+  // all 8 instances. Saves the three L6 deflates + filter passes per
+  // non-palette form (~-0.9 s full program, byte-identical). Same class of
+  // trim as v13's filter-3 drop.
+  forms.push({ colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: [0, 'brute'] });
   return forms;
 }
 
@@ -788,15 +821,14 @@ function encode(rgba, width, height, id) {
   // i003 −60 B under the iterate, i008 −23 B, at ~+1.0/+1.0/+0.6 s CPU;
   // i004/i006 keep their v8/v9 −185/−202 B). Chain 384 is kept only where
   // it was measured to win on the shipped (iterate) configs.
-  // v13: i004 parses at chain 512 (harness: 98,965 -> 98,854, -111 B for
-  // ~+0.3 s CPU) — the cheapest remaining byte spend once the palette
-  // parses were funded; everything else is 256 (see the trim comment in
-  // the v13 notes). i007 keeps its fixed-path chain 1024 below.
+  // v14: i006 stays at 256 — its 384 restore (-157 B, ~+0.6 s) is NOT
+  // shipped: candidate C (with it) ran 44.4/47.8/48.5 s, i.e. over the
+  // 48 s gate on the third run. i002/i003/i008 stay at 256, i004 at 512.
   const chainCap = id === 'i004' ? 512 : 256;
-  // v12: the fixed-filter whole-stream parse (i007) runs at chain 1024,
-  // single pass — the iterate gains only 417 bytes there for ~0.9 s CPU.
+  // v14: i007 iterates at chain 1024 (harness: 57,143 -> 56,726, -417 B
+  // for ~+0.6 s) — the second iteration runs on the fixed-filter path too.
   const fixedChainCap = id === 'i007' ? 1024 : 384;
-  const fixedIterate = id !== 'i007';
+  const fixedIterate = true;
   // v9: 448 KiB blocks on i004 and i006 (the chain-384 instances — the
   // longer chains benefit from the longer blocks: −150/−687 bytes vs 384
   // KiB under the multi-distance parse, at lower CPU). On i002/i003/i008
