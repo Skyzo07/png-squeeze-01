@@ -34,7 +34,7 @@ Per image, in order:
    frequencies, then one shortest-path optimal parse over literal costs and
    length-code endpoints, hash chains capped at 256 for the optimal parse
    (384 on i004, where longer chains measure better) and 64 for the greedy
-   seed, dynamic or fixed Huffman blocks per 256 KiB,
+   seed, dynamic or fixed Huffman blocks per 384 KiB,
    Huffman lengths capped by rebuilding from scaled-down frequencies). The
    parse is skipped on palette forms and on fixed-filter streams (on the
    practice set every such parse lost bytes, while every non-palette brute
@@ -50,11 +50,16 @@ environment, no randomness — so two runs write byte-identical output.
 ## Measured (direct runs + the kit's sealed scorer, practice set; `grade-local`
 times out on the throttled dev VM, so the scorer was run directly as v3/v4 did)
 
-- **Score 722,013** (v4: 721,873; v3: 719,535; v2: 717,828; baseline fixed-paeth 1.0.0: 420,399 on the
-  same set) — v5 gains only on i004 (−185 bytes, chain cap 384 there)
-- Per instance (points): i001 718.4, i002 717.7, i003 717.5, i004 725.2,
-  i005 742.3, i006 719.9, i007 701.9, i008 733.3 — all 8 answered, passed
-- Runtime ≈ 44 s of CPU per full set on the dev machine (v4: ≈ 42 s);
+- **Score 722,366** (v5: 722,013; v4: 721,873; v3: 719,535; v2: 717,828; baseline fixed-paeth 1.0.0: 420,399 on the
+  same set) — v6 switches the optimal-parse block size from 256 KiB to
+  384 KiB globally (i002 −377 bytes, i003 −701 bytes; i004 +121, i006 +177,
+  i008 +189 bytes — net +353). Two v6 ideas were tried and rejected on the
+  practice set: dropping the second optimal-parse iteration on i008 loses
+  218 bytes for ~0.1 s saved, and chain cap 384 on i002 as well costs
+  ~+3.7 s CPU (49.3 s total), breaching the 48 s budget
+- Per instance (points): i001 718.4, i002 722.3, i003 721.9, i004 724.4,
+  i005 742.3, i006 719.3, i007 701.9, i008 728.6 — all 8 answered, passed
+- Runtime ≈ 46 s of CPU per full set on the dev machine (v5: ≈ 44 s);
   the grading server's wall budget is 60 s (v2 measured ≈ 24 s there)
 - Two executions reproduce byte for byte (determinism checked directly;
   the kit's own scorer confirms every instance pixel-exact)

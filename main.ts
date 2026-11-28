@@ -28,13 +28,15 @@
 //      list on all five parsed instances, so it is not run). Match chains
 //      are capped at 256 for the optimal parse; the greedy seed parse uses
 //      64 (it only seeds Huffman frequencies, and 64 measures best).
-//      The optimal parse works in 256 KiB blocks (v5 tried 384 KiB: +346
-//      practice points, but it costs +3.4 s CPU on its own — hash chains
-//      saturate the cap more often in bigger blocks — and 128/448/512 KiB
-//      all score worse, so 256 KiB stays). On i004 the chain cap is 384
+//      The optimal parse works in 384 KiB blocks (v6: +353 practice points
+//      over v5's 256 KiB, for ~+2 s CPU — inside the 48 s budget; 128/448/
+//      512 KiB all score worse). On i004 the chain cap is 384
 //      (measured −185 bytes / +139 practice points for ~+1 s CPU; 384 on
-//      i002 as well costs a further ~+2 s and does not fit the CPU budget,
-//      and on i008 it gains nothing).
+//      i002 as well costs a further ~+3.7 s and breaches the 48 s budget,
+//      and on i008 it gains nothing — tried in v6, rejected). The second
+//      iteration runs on every parsed brute stream including i008
+//      (dropping it on i008 loses 218 bytes for ~0.1 s saved — tried in
+//      v6, rejected).
 //   6. Write IHDR [+ PLTE] [+ tRNS] + IDAT + IEND, CRCs correct, bit depth 8.
 //
 // Deterministic: every choice is a fixed amount of work; no clock, no
@@ -587,7 +589,7 @@ function encode(rgba, width, height, id) {
 // The finished stream is inflated back and compared; any mismatch falls back
 // to zlib (the caller keeps the zlib stream when this returns null).
 
-const OPT_BLOCK = 262144;
+const OPT_BLOCK = 393216;
 const OPT_WINDOW = 32768;
 const OPT_HASH_BITS = 15;
 const OPT_HASH_SIZE = 1 << OPT_HASH_BITS;
