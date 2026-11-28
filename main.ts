@@ -118,6 +118,32 @@
 //      384 on i002 (−136 B), i003 (−60 B) and i008 (−23 B). Palette
 //      minsum/entropy screens stay dropped (see the v11 held-out check
 //      in measure-v11/V11-NOTES.md).
+//      (v12: the long-chain story continues — the chain cap, not the DP,
+//      is the binding constraint on the whole-stream parses. i007 at
+//      chain 1024 (was 384) gains -2,735 bytes, -2,884 with a greedy
+//      seed chain of 128 instead of 64: the seed tables shape the
+//      iterate; 128 wins only on i007/i001/i005, it loses on
+//      i003/i004/i006/i008, so it is per-instance, not global; 192/256
+//      tie 128. Chain 1536/2048 gain only -150/-190 more for +5.4/+4.1 s
+//      CPU — past the knee. The i007 iterate at chain 1024 gains only
+//      417 bytes for ~0.9 s CPU, so it is OFF on i007 (the one place the
+//      second pass does not pay); everywhere else it stays on. i003
+//      SHORT_STEPS=6 + SHORT_DIST=256 gains -17 bytes at no CPU cost
+//      (6/256 also wins on i002 and i007 at chain 384, but loses on
+//      i004/i006/i008, so it is per-instance too). i004 chain 512 was
+//      measured (-111 bytes, +0.3 s) but NOT shipped: the full config
+//      ran 47.5/48.8 s CPU and the ~48 s gate needs the margin. Palette
+//      best-data parses were measured in v12 and NOT shipped: parsing
+//      the palette brute stream loses on both i001 (+67) and i005 (+294),
+//      and parsing the L9 winner's filter-0 stream wins big (i001 -1,081
+//      at chain 1024, i005 -1,479) but costs +3.9/+5.9 s CPU — it does
+//      not fit the budget next to i007-1024 (see measure-v12/V12-NOTES.md
+//      for the knapsack). A 4-byte hash and good-match early exits were
+//      both measured and rejected on i007-1024 (hash4: +78 bytes, no CPU
+//      saved; early exit at len>=64/steps>=128: +1,475 bytes — the
+//      late-chain long matches ARE the win). Screen level 1 (saves
+//      ~1.8 s) reorders the winners on i001/i005/i008 and brute level 1
+//      worsens every brute stream — both rejected.)
 //   7. Write IHDR [+ PLTE] [+ tRNS] + IDAT + IEND, CRCs correct, bit depth 8.
 //
 // Deterministic: every choice is a fixed amount of work; no clock, no
@@ -565,6 +591,13 @@ const chunkBytes = (form) =>
   (form.plte === null ? 0 : 12 + form.plte.length) + (form.trns === null ? 0 : 12 + form.trns.length);
 
 function encode(rgba, width, height, id) {
+  // v12 per-instance parse params (measured on the practice set; see the
+  // header). SHORT_STEPS/SHORT_DIST and CHAIN_GREEDY are module globals
+  // read by optFindMatch/greedyParse; each instance sets them before its
+  // parse, and the match cache is keyed on them too (see optimalParse).
+  if (id === 'i003') { SHORT_STEPS = 6; SHORT_DIST = 256; }
+  else { SHORT_STEPS = 8; SHORT_DIST = 512; }
+  CHAIN_GREEDY = id === 'i007' ? 128 : 64;
   const forms = formsOf(rgba);
   const screened = [];
   for (let fi = 0; fi < forms.length; fi++) {
@@ -667,6 +700,10 @@ function encode(rgba, width, height, id) {
   // i004/i006 keep their v8/v9 −185/−202 B). Chain 384 is kept only where
   // it was measured to win on the shipped (iterate) configs.
   const chainCap = id === 'i002' || id === 'i003' || id === 'i004' || id === 'i006' || id === 'i008' ? 384 : 256;
+  // v12: the fixed-filter whole-stream parse (i007) runs at chain 1024,
+  // single pass — the iterate gains only 417 bytes there for ~0.9 s CPU.
+  const fixedChainCap = id === 'i007' ? 1024 : 384;
+  const fixedIterate = id !== 'i007';
   // v9: 448 KiB blocks on i004 and i006 (the chain-384 instances — the
   // longer chains benefit from the longer blocks: −150/−687 bytes vs 384
   // KiB under the multi-distance parse, at lower CPU). On i002/i003/i008
@@ -690,7 +727,7 @@ function encode(rgba, width, height, id) {
       // way (−197 bytes, −0.8 s CPU).
       const isFixed = typeof optChoice === 'number';
       const opt = isFixed
-        ? deflateOptimal(optData, true, 384, optData.length, true)
+        ? deflateOptimal(optData, fixedIterate, fixedChainCap, optData.length, true)
         : deflateOptimal(optData, iterate, chainCap, blockSize, true);
       if (opt !== null) {
         const bytes = opt.length + chunkBytes(optForm);
@@ -722,7 +759,7 @@ const OPT_BLOCK = 393216;
 const OPT_WINDOW = 32768;
 const OPT_HASH_BITS = 15;
 const OPT_HASH_SIZE = 1 << OPT_HASH_BITS;
-const CHAIN_GREEDY = 64;
+let CHAIN_GREEDY = 64;
 const CHAIN_OPT = 256;
 
 const LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
@@ -762,7 +799,7 @@ const FIXED_DIST_CODE = canonicalCodes(FIXED_DIST_LEN);
 
 const OPT_HEAD = new Int32Array(OPT_HASH_SIZE);
 let OPT_PREV = new Int32Array(OPT_BLOCK);
-const SHORT_DIST = 512;
+let SHORT_DIST = 512;
 // v9: the short-distance match is only tracked over the first SHORT_STEPS
 // chain steps (most recent first — short distances concentrate there).
 // Measured on the practice set: 16 beats uncapped on every parsed stream
@@ -773,7 +810,7 @@ const SHORT_DIST = 512;
 // i004 −46, i007 −62 on iterate, i008 −19; only i006 iterate is +11
 // worse — so 8 is the new single global value. SHORT_STEPS=4 loses
 // on i003/i004/i006 and only wins on i002 iterate, so 8 stands.)
-const SHORT_STEPS = 8;
+let SHORT_STEPS = 8;
 
 function optHash(data, i) {
   return ((data[i] * 31 + data[i + 1]) * 31 + data[i + 2]) & (OPT_HASH_SIZE - 1);
@@ -1083,7 +1120,7 @@ function optimalParse(data, litLen, distLen, cap, multi = false, matchCache = nu
   // then costs only its DP + backtrack, ~0.5–0.8 s per instance instead
   // of a full second parse.
   let longest, mdist, longest2, mdist2;
-  const canReuse = matchCache !== null && matchCache.data === data && matchCache.cap === cap && matchCache.multi === multi && matchCache.longest !== undefined && matchCache.longest.length === n;
+  const canReuse = matchCache !== null && matchCache.data === data && matchCache.cap === cap && matchCache.multi === multi && matchCache.steps === SHORT_STEPS && matchCache.dist === SHORT_DIST && matchCache.longest !== undefined && matchCache.longest.length === n;
   if (canReuse) {
     longest = matchCache.longest; mdist = matchCache.mdist;
     longest2 = matchCache.longest2; mdist2 = matchCache.mdist2;
@@ -1106,6 +1143,7 @@ function optimalParse(data, litLen, distLen, cap, multi = false, matchCache = nu
     }
     if (matchCache !== null) {
       matchCache.data = data; matchCache.cap = cap; matchCache.multi = multi;
+      matchCache.steps = SHORT_STEPS; matchCache.dist = SHORT_DIST;
       matchCache.longest = longest; matchCache.mdist = mdist;
       matchCache.longest2 = longest2; matchCache.mdist2 = mdist2;
     }
