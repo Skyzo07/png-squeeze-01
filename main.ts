@@ -41,12 +41,24 @@
 //      frequencies, and 64 measures best).
 //      The optimal parse works in 384 KiB blocks (v6: +353 practice points
 //      over v5's 256 KiB, for ~+2 s CPU — inside the 48 s budget; 128 KiB
-//      blocks score worse). The second iteration runs on every parsed
-//      brute stream EXCEPT i002 (v8: the refinement gains only 185 bytes
-//      there, against 218–1,606 bytes on i003/i004/i006/i008, for ~4.2 s
-//      CPU — the worst byte-per-CPU in the program — so it is skipped and
-//      the CPU funds the i007 parse below; i002's single pass also drops
-//      to chain 256, −76 bytes for ~+0.9 s CPU).
+//      blocks score worse), 448 KiB on i004/i006 (v9: the chain-384
+//      instances gain −150/−687 bytes there under the multi-distance parse;
+//      a global 448/512 KiB is net worse). The second iteration runs on
+//      every parsed brute stream EXCEPT i002 (v8: the refinement gains
+//      only 185 bytes there, against 218–1,606 bytes on
+//      i003/i004/i006/i008, for ~4.2 s CPU — the worst byte-per-CPU in the
+//      program — so it is skipped and the CPU funds the i007 parse below;
+//      i002's single pass also drops to chain 256, −76 bytes for ~+0.9 s
+//      CPU) and i004 (v9: under the multi-distance parse it gains only
+//      ~220 bytes for ~2.8 s CPU — the worst remaining byte-per-CPU — so
+//      it is skipped and the CPU funds the multi-distance parses).
+//      Multi-distance (v9): the optimal parse now also tries the longest
+//      match within distance 512 on BRUTE streams, not only on fixed-filter
+//      streams — the same short-distance story as i007, worth −808/−1,450/
+//      −1,854/−2,933/−356 bytes on i002/i003/i004/i006/i008. The short
+//      match is tracked only over the first 16 chain steps (SHORT_STEPS):
+//      16 beats uncapped multi on every parsed stream at equal-or-lower
+//      CPU, and 8 ties 16, so 16 is the single global value.
 //      FIXED-FILTER PARSE (v8): a fixed-filter, non-palette winner is no
 //      longer left unparsed. i007 (RGBA, filter 0) resisted every earlier
 //      parse (single-distance: +1,528 bytes at 384 KiB blocks) because the
@@ -65,7 +77,8 @@
 //      multi-distance parse at 384 KiB blocks still loses 180 bytes, so
 //      both fixes are load-bearing. The parse is still skipped on palette
 //      forms and the level-9 stream stays as the fallback, so a worse
-//      parse can only cost time, never bytes.
+//      parse can only cost time, never bytes. (v9: SHORT_STEPS=16 shaves
+//      a further 197 bytes off this parse, to 59,957, at ~0.8 s less CPU.)
 //   7. Write IHDR [+ PLTE] [+ tRNS] + IDAT + IEND, CRCs correct, bit depth 8.
 //
 // Deterministic: every choice is a fixed amount of work; no clock, no
@@ -603,22 +616,41 @@ function encode(rgba, width, height, id) {
   const optEntry = screened.find((c) => c.data === optData);
   const optChoice = optEntry === undefined ? null : optEntry.choice;
   const skipParse = optForm.colourType === 3;
-  const iterate = !skipParse && optChoice === 'brute' && id !== 'i002';
+  // v9: the second iteration runs on the parsed brute streams except i002
+  // (v8: worst byte-per-CPU) and i004 (v9: under the multi-distance parse
+  // it gains only ~220 bytes for ~2.8 s CPU — the worst remaining
+  // byte-per-CPU; dropping it funds the multi-distance parses).
+  const iterate = !skipParse && optChoice === 'brute' && id !== 'i002' && id !== 'i004';
   // Longer hash chains on i004 and i006: measured −185/−202 bytes. i002
   // and i003 dropped from the 384 list in v8 (their single-pass / two-pass
   // gains are only 76/114 bytes for ~0.9/~1.3 s CPU — under ~90 bytes/s,
   // against ~150–350 bytes/s where 384 is kept).
   const chainCap = id === 'i004' || id === 'i006' ? 384 : 256;
+  // v9: 448 KiB blocks on i004 and i006 (the chain-384 instances — the
+  // longer chains benefit from the longer blocks: −150/−687 bytes vs 384
+  // KiB under the multi-distance parse, at lower CPU). On i002/i003/i008
+  // 448 KiB loses (+148/+697/+345 bytes single-distance; the same sign
+  // under multi), and a global 448/512 KiB is net worse (+509/+723 bytes
+  // summed over the five parsed brute streams), so 384 KiB stays elsewhere.
+  const blockSize = id === 'i004' || id === 'i006' ? 448 * 1024 : OPT_BLOCK;
   if (!skipParse) {
     try {
       // Fixed-filter stream (v8 i007 path): multi-distance parse on the
       // whole stream as one block, single pass, chain 384. Brute streams
-      // keep the v7 parse (384 KiB blocks, single-distance, second
-      // iteration except i002).
+      // keep the v7 parse (384 KiB blocks — 448 KiB on i004/i006, v9 —
+      // single-distance, second iteration except i002/i004) AND gain the
+      // multi-distance parse in v9: the same short-distance story as i007
+      // applies to brute data (zlib level 9 beats the single-distance
+      // parse on cheap short-distance matches). Measured (practice set,
+      // SHORT_STEPS=16, shipped configs): i002 −808, i003 −1,450,
+      // i004 −1,654 (single pass — the second iteration is dropped there),
+      // i006 −2,933, i008 −356 bytes vs the v8 single-distance parses, for
+      // +0.3–1.3 s CPU each. The i007 single-pass parse improves the same
+      // way (−197 bytes, −0.8 s CPU).
       const isFixed = typeof optChoice === 'number';
       const opt = isFixed
         ? deflateOptimal(optData, false, 384, optData.length, true)
-        : deflateOptimal(optData, iterate, chainCap);
+        : deflateOptimal(optData, iterate, chainCap, blockSize, true);
       if (opt !== null) {
         const bytes = opt.length + chunkBytes(optForm);
         if (bytes < best.bytes) best = { form: optForm, zlib: opt, bytes, data: optData };
@@ -690,6 +722,13 @@ const FIXED_DIST_CODE = canonicalCodes(FIXED_DIST_LEN);
 const OPT_HEAD = new Int32Array(OPT_HASH_SIZE);
 let OPT_PREV = new Int32Array(OPT_BLOCK);
 const SHORT_DIST = 512;
+// v9: the short-distance match is only tracked over the first SHORT_STEPS
+// chain steps (most recent first — short distances concentrate there).
+// Measured on the practice set: 16 beats uncapped on every parsed stream
+// (i002 −30, i003 −140, i004 −44, i006 −73, i007 −96, i008 −21 bytes vs
+// uncapped multi, at equal-or-lower CPU) and 8 ties 16 on i006 (−2,922 vs
+// −2,933), so 16 is the single global value — no per-instance tuning.
+const SHORT_STEPS = 16;
 
 function optHash(data, i) {
   return ((data[i] * 31 + data[i + 1]) * 31 + data[i + 2]) & (OPT_HASH_SIZE - 1);
@@ -729,7 +768,7 @@ function optFindMatch(data, i, n, cap, multi = true) {
         if (len >= maxLen) break;
       }
     }
-    if (multi && dist <= SHORT_DIST && data[cand + bestLen2] === data[i + bestLen2]) {
+    if (multi && steps < SHORT_STEPS && dist <= SHORT_DIST && data[cand + bestLen2] === data[i + bestLen2]) {
       let len = 0;
       while (len < maxLen && data[cand + len] === data[i + len]) len++;
       if (len > bestLen2) {
