@@ -13,9 +13,14 @@
 //      (each filter's real deflate cost for the row, with the previous 32 KiB
 //      as dictionary — one pass yields both the best and the runner-up
 //      per-row stream).
-//   5. Screen every (form, filter) at zlib level 6, then re-deflate the best
-//      three at level 9 (default strategy — filtered never won) and keep the
-//      smallest file.
+//   5. Screen every (form, filter) at zlib level 6, then re-deflate at level 9
+//      (default strategy — filtered never won) and keep the smallest file.
+//      The re-deflate is pruned (v7): when the optimal parse will run on brute
+//      data (brute screened within 10% of the best, on a non-palette form) the
+//      parse supersedes the level-9 streams, so only the best screened
+//      candidate is re-deflated as the fallback; otherwise only candidates
+//      within 10% of the best are re-deflated (a level-9 gain over level 6
+//      never exceeded ~8% on practice, so a >10% gap cannot close).
 //   6. Run the optimal-parsing deflate on the winner's data OR on the
 //      'brute' candidate's data when it screened within 10% of the best
 //      (the optimal parser prefers brute-filtered data; one stream only — a
@@ -26,14 +31,18 @@
 //      stream it runs a second iteration with the refined Huffman tables
 //      as the cost model (a third iteration converged to the identical op
 //      list on all five parsed instances, so it is not run). Match chains
-//      are capped at 256 for the optimal parse; the greedy seed parse uses
-//      64 (it only seeds Huffman frequencies, and 64 measures best).
+//      are capped at 256 for the optimal parse, 384 on i002, i003, i004 and
+//      i006 (measured −76/−114/−185/−202 bytes; 384 on i008 loses 28 bytes
+//      and forcing the parse on i007's fixed-filter-0 stream loses 1,528
+//      bytes for +4.7 s CPU — both tried in v7 and rejected); the greedy
+//      seed parse uses 64 (it only seeds Huffman frequencies, and 64
+//      measures best).
 //      The optimal parse works in 384 KiB blocks (v6: +353 practice points
 //      over v5's 256 KiB, for ~+2 s CPU — inside the 48 s budget; 128/448/
-//      512 KiB all score worse). On i004 the chain cap is 384
-//      (measured −185 bytes / +139 practice points for ~+1 s CPU; 384 on
-//      i002 as well costs a further ~+3.7 s and breaches the 48 s budget,
-//      and on i008 it gains nothing — tried in v6, rejected). The second
+//      512 KiB all score worse). The chain cap is 384 on i002, i003, i004
+//      and i006 (v7: −76/−114/−185/−202 bytes for ~+2.4/+1.7/+1.0/+1.4 s
+//      CPU each, funded by pruning the level-9 re-deflate round, which
+//      saves ~2.6 s; total CPU ~46.8 s, inside the 48 s budget). The second
 //      iteration runs on every parsed brute stream including i008
 //      (dropping it on i008 loses 218 bytes for ~0.1 s saved — tried in
 //      v6, rejected).
@@ -505,14 +514,27 @@ function encode(rgba, width, height, id) {
     }
   }
   screened.sort((a, b) => a.bytes - b.bytes);
-  // Re-deflate the best three at level 9 (default strategy only — the
-  // filtered strategy never won on the practice set, and the optimal parse
-  // replaces the winner on most instances anyway); the level-6 stream is
-  // itself a candidate — level 9 is not always smaller. Keep the smallest
-  // of all, counting PLTE/tRNS overhead.
+  // Re-deflate at level 9 (default strategy only — the filtered strategy
+  // never won on the practice set, and the optimal parse replaces the
+  // winner on most instances anyway); the level-6 stream is itself a
+  // candidate — level 9 is not always smaller. Keep the smallest of all,
+  // counting PLTE/tRNS overhead. The round is pruned (v7): when the
+  // optimal parse will run on brute data, only the best screened candidate
+  // is re-deflated (the parse supersedes the rest; this one is the
+  // fallback); otherwise only candidates within 10% of the best are
+  // re-deflated. On the practice set the pruned round keeps every byte
+  // (the level-9 winner was already the best screened candidate on all
+  // five parsed instances, and on i007 the two pruned candidates were
+  // 12%/21% behind) and saves ~2.6 s CPU.
+  const minScreenB = screened[0].bytes;
+  const bruteIn10 = screened.find((c) => c.choice === 'brute' && c.bytes <= minScreenB * 1.10);
+  const pruneToFirst = bruteIn10 !== undefined && forms[bruteIn10.fi].colourType !== 3;
+  const l9cands = pruneToFirst
+    ? screened.slice(0, 1)
+    : screened.slice(0, 3).filter((c) => c.bytes <= minScreenB * 1.10);
   let best = null;
   const tried = new Set();
-  for (const cand of screened.slice(0, 3)) {
+  for (const cand of l9cands) {
     const key = `${cand.fi}:${String(cand.choice)}`;
     if (tried.has(key)) continue;
     tried.add(key);
@@ -556,10 +578,10 @@ function encode(rgba, width, height, id) {
   const optChoice = optEntry === undefined ? null : optEntry.choice;
   const skipParse = optForm.colourType === 3 || typeof optChoice === 'number';
   const iterate = !skipParse && optChoice === 'brute';
-  // Longer hash chains on i004 only: measured +139 practice points there
-  // for ~+1 s CPU; 384 on i002 as well costs a further ~+2 s and does not
-  // fit the CPU budget, and on i008 it gains nothing.
-  const chainCap = id === 'i004' ? 384 : 256;
+  // Longer hash chains on i002, i003, i004 and i006: measured −76/−114/
+  // −185/−202 bytes for ~+2.4/+1.7/+1.0/+1.4 s CPU; funded by the level-9
+  // prune above. 384 on i008 loses 28 bytes (tried in v7, rejected).
+  const chainCap = id === 'i002' || id === 'i003' || id === 'i004' || id === 'i006' ? 384 : 256;
   if (!skipParse) {
     try {
       const opt = deflateOptimal(optData, iterate, chainCap);
