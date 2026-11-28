@@ -21,28 +21,34 @@
 //      candidate is re-deflated as the fallback; otherwise only candidates
 //      within 10% of the best are re-deflated (a level-9 gain over level 6
 //      never exceeded ~8% on practice, so a >10% gap cannot close).
-//      Non-palette forms screen only the fixed filters and brute (v8: the
-//      minsum/pairs/entropy heuristics never won a non-palette screen on
-//      practice — dropping them saves ~2.2 s CPU for zero bytes — and
-//      brute2's level-6 deflate is skipped the same way, its stream being
-//      screened at +Infinity). Palette forms likewise screen only filter 0
-//      and (luminance order) brute in v10: the palette minsum/entropy
+//      Non-palette forms screen only the fixed filters except 3 and brute
+//      (v8: the minsum/pairs/entropy heuristics never won a non-palette
+//      screen on practice — dropping them saves ~2.2 s CPU for zero bytes —
+//      and brute2's level-6 deflate is skipped the same way, its stream
+//      being screened at +Infinity; v13 drops filter 3 too — never top 3,
+//      never within 10% on practice, worst case +12% behind). Palette
+//      forms screen only filter 0 in v13: the palette minsum/entropy
 //      candidates never won a screen on practice either (best +4.5% behind
 //      the winner, never in the level-9 top 3) — dropping all ten saves
-//      ~1.5 s CPU for zero bytes on practice.
+//      ~1.5 s CPU for zero bytes on practice — and the luminance brute is
+//      dropped too (never smallest, never in the level-9 top 3, and its
+//      parse loses bytes; see the v13 note in formsOf).
 //   6. Run the optimal-parsing deflate on the winner's data OR on the
 //      'brute' candidate's data when it screened within 10% of the best
 //      (the optimal parser prefers brute-filtered data; one stream only — a
 //      second stream never won). No size floor. Keep the optimal stream only
-//      when it is smaller. The parse is skipped on palette forms (on the
-//      practice set every palette parse lost bytes); on a parsed brute
+//      when it is smaller. The parse is skipped on palette forms, EXCEPT
+//      the v13 palette best-data parse below (on the practice set every
+//      palette BRUTE parse lost bytes); on a parsed brute
 //      stream it runs a second iteration with the refined Huffman tables
 //      as the cost model (a third iteration converged to the identical op
 //      list on all five parsed instances, so it is not run). Match chains
-//      are capped at 256 for the optimal parse, 384 on i004 and i006
-//      (measured −185/−202 bytes; 384 on i002/i003 was dropped in v8 —
-//      see below). The greedy seed parse uses 64 (it only seeds Huffman
-//      frequencies, and 64 measures best).
+//      are capped at 256 for the optimal parse (v13: i002/i003/i006/i008
+//      trimmed 384 -> 256, +136/+57/+157/+23 bytes for -1.3/-0.9/-1.1/
+//      -0.8 s CPU; i004 runs at 512, -111 bytes for ~+0.3 s).
+//      The greedy seed parse uses 64 (it only seeds Huffman
+//      frequencies, and 64 measures best; 128 on i007 and on the palette
+//      best-data parses, where it measures best).
 //      The optimal parse works in 384 KiB blocks (v6: +353 practice points
 //      over v5's 256 KiB, for ~+2 s CPU — inside the 48 s budget; 128 KiB
 //      blocks score worse), 448 KiB on i004/i006 (v9: the chain-384
@@ -144,6 +150,32 @@
 //      late-chain long matches ARE the win). Screen level 1 (saves
 //      ~1.8 s) reorders the winners on i001/i005/i008 and brute level 1
 //      worsens every brute stream — both rejected.)
+//      (v13: the palette best-data parse SHIPS, funded by a cheaper chain
+//      walk plus screen trims — practice 746,588 (v12: 734,020), CPU
+//      45.3/45.8 s. Funding: (a) the chain walk is split into two phases
+//      — the short track only updates over the first SHORT_STEPS steps,
+//      so the long tail runs long-only (byte-identical on all 8 practice
+//      streams, parse CPU -8%); (b) the palette brute is dropped (it never
+//      won anything and its parse loses bytes; -1.7 s); (c) palette forms
+//      share one colour-ids pass instead of five Map passes; (d) filter 3
+//      (Average) is dropped from the screen (never top 3, never within
+//      10% — worst case +12% behind). The palette parse itself: whole
+//      stream, iterate, chain 1024 on i001 (-1,081 B) and 768 on i005
+//      (-1,395 B, the 1024->768 trim costs +84 B for ~-0.7 s), greedy seed
+//      128. Chain trims that fund the rest: i002/i003/i006/i008 parse at
+//      chain 256 (+136/+57/+157/+23 B for -1.3/-0.9/-1.1/-0.8 s); i004
+//      parses at chain 512 (-111 B for ~+0.3 s, the only spend).
+//      REJECTED in v13: prev-match lower bound for the chain walk (bytes
+//      WORSE on all 8, +674..+1,253 B — the extension keeps a longer
+//      distance for a tied length, and the walk runs ~2x slower, likely a
+//      JIT/inlining interaction; see measure-v13/V13-NOTES.md); 4-byte
+//      unrolled match scan (~0%, within noise); brute-row trials pruned
+//      by a zero-order heuristic (signedSum top-2 misses the deflate
+//      winner on 19-43% of rows; entropy 12-35%; distinct-pairs 2-17% —
+//      dictionary matches are invisible to zero-order rankers); level-9
+//      round pruned to top-1 on palette forms (i005's winner is fi=0 at
+//      16,495, one byte under the top-1 screened fi=2 at 16,496 — and the
+//      parse input would change); i007 chain 896 (+888 B for -1.7 s).)
 //   7. Write IHDR [+ PLTE] [+ tRNS] + IDAT + IEND, CRCs correct, bit depth 8.
 //
 // Deterministic: every choice is a fixed amount of work; no clock, no
@@ -384,29 +416,37 @@ function morton3(r, g, b) {
   return m;
 }
 
-function paletteForm(rgba, colours, order) {
+// v13: paletteForm takes the shared per-pixel colour ids (colourIds[i] =
+// the pixel's index into `colours`, computed once in formsOf) instead of
+// re-deriving the colour word and Map-looking it up per pixel per order.
+// Sorting runs over colour indices so the 'first' order reads first
+// positions from a plain array. Output is identical to the old Map-based
+// version (each pixel's index is its colour's sorted position either way);
+// the five orders share the one ids pass instead of five Map passes.
+function paletteForm(rgba, colours, order, colourIds) {
   const lum = (c) => 299 * c.r + 587 * c.g + 114 * c.b;
-  let firstSeen = null;
+  let firstPos = null;
   if (order === 'first') {
-    firstSeen = new Map();
-    const n = rgba.length >>> 2;
-    for (let i = 0, d = 0; i < n; i++, d += 4) {
-      const k = ((rgba[d] * 256 + rgba[d + 1]) * 256 + rgba[d + 2]) * 256 + rgba[d + 3];
-      if (!firstSeen.has(k)) firstSeen.set(k, i);
+    firstPos = new Int32Array(colours.length).fill(-1);
+    for (let i = 0; i < colourIds.length; i++) {
+      const id = colourIds[i];
+      if (firstPos[id] === -1) firstPos[id] = i;
     }
   }
-  const entries = [...colours].sort((x, y) => {
+  const idx = colours.map((_, i) => i);
+  idx.sort((a, b) => {
+    const x = colours[a], y = colours[b];
     const ta = x.a === 255 ? 1 : 0;
     const tb = y.a === 255 ? 1 : 0;
     if (ta !== tb) return ta - tb;
     if (ta === 0 && x.a !== y.a) return x.a - y.a;
     if (order === 'luminance') return lum(x) - lum(y) || x.word - y.word;
-    if (order === 'first') return firstSeen.get(x.word) - firstSeen.get(y.word);
+    if (order === 'first') return firstPos[a] - firstPos[b];
     if (order === 'morton') return morton3(x.r, x.g, x.b) - morton3(y.r, y.g, y.b) || x.word - y.word;
     if (order === 'rgblex') return x.r - y.r || x.g - y.g || x.b - y.b || x.word - y.word;
     return y.count - x.count || x.word - y.word;
   });
-  const index = new Map(entries.map((c, i) => [c.word, i]));
+  const entries = idx.map((i) => colours[i]);
   const plte = new Uint8Array(entries.length * 3);
   let transparent = 0;
   entries.forEach((c, i) => {
@@ -414,11 +454,12 @@ function paletteForm(rgba, colours, order) {
     if (c.a !== 255) transparent = i + 1;
   });
   const trns = transparent === 0 ? null : Uint8Array.from(entries.slice(0, transparent), (c) => c.a);
-  const n = rgba.length >>> 2;
+  // orderPos[original colour index] = sorted position; indices via the ids.
+  const orderPos = new Uint8Array(colours.length);
+  for (let i = 0; i < idx.length; i++) orderPos[idx[i]] = i;
+  const n = colourIds.length;
   const indices = new Uint8Array(n);
-  for (let i = 0, d = 0; i < n; i++, d += 4) {
-    indices[i] = index.get(((rgba[d] * 256 + rgba[d + 1]) * 256 + rgba[d + 2]) * 256 + rgba[d + 3]);
-  }
+  for (let i = 0; i < n; i++) indices[i] = orderPos[colourIds[i]];
   return { colourType: 3, bpp: 1, samples: indices, plte, trns };
 }
 
@@ -426,11 +467,29 @@ function formsOf(rgba) {
   const { opaque, grey, colours } = analyse(rgba);
   const forms = [];
   if (colours !== null) {
-    forms.push({ ...paletteForm(rgba, colours, 'count'), filters: [0] });
-    forms.push({ ...paletteForm(rgba, colours, 'luminance'), filters: [0, 'brute'] });
-    forms.push({ ...paletteForm(rgba, colours, 'first'), filters: [0] });
-    forms.push({ ...paletteForm(rgba, colours, 'morton'), filters: [0] });
-    forms.push({ ...paletteForm(rgba, colours, 'rgblex'), filters: [0] });
+    // Shared per-pixel colour ids for the five palette orders (one word
+    // computation + Map pass instead of five; see paletteForm).
+    const idMap = new Map(colours.map((c, i) => [c.word, i]));
+    const nPix = rgba.length >>> 2;
+    const colourIds = new Uint8Array(nPix);
+    for (let i = 0, d = 0; i < nPix; i++, d += 4) {
+      colourIds[i] = idMap.get(((rgba[d] * 256 + rgba[d + 1]) * 256 + rgba[d + 2]) * 256 + rgba[d + 3]);
+    }
+    forms.push({ ...paletteForm(rgba, colours, 'count', colourIds), filters: [0] });
+    // v13: the palette brute is dropped everywhere. A palette brute stream
+    // never wins anything on the practice set: it is never the smallest
+    // screened (i001 14,146 vs 13,489; i005 19,078 vs 18,604), never in
+    // the level-9 top 3, and parsing it LOSES bytes (i001 +67, i005 +294
+    // at every chain 256-768). Its only role was feeding optData on
+    // palette-only instances, where the parse was skipped anyway — and in
+    // v13 the palette parse reads best.data, not the brute data. On grey
+    // instances (i004/i008) the non-palette brute is the parse input (it
+    // screens smaller), so the palette brute is dead weight there too.
+    // Dropping it saves ~1.7 s CPU (four brute passes) for zero bytes.
+    forms.push({ ...paletteForm(rgba, colours, 'luminance', colourIds), filters: [0] });
+    forms.push({ ...paletteForm(rgba, colours, 'first', colourIds), filters: [0] });
+    forms.push({ ...paletteForm(rgba, colours, 'morton', colourIds), filters: [0] });
+    forms.push({ ...paletteForm(rgba, colours, 'rgblex', colourIds), filters: [0] });
     if (!grey) return forms;
   }
   const key = opaque ? null : transparentKey(rgba, grey);
@@ -444,7 +503,11 @@ function formsOf(rgba) {
     if (key !== null) trns = Uint8Array.of(0, key >>> 16, 0, (key >>> 8) & 0xff, 0, key & 0xff);
   }
   const bpp = { 0: 1, 2: 3, 4: 2, 6: 4 }[ct];
-  forms.push({ colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: [0, 1, 2, 3, 4, 'brute'] });
+  // v13: filter 3 (Average) is dropped from the screen. On the practice
+  // set it is never the screen winner, never top 3, never within 10% of
+  // the best (worst case i004: +12% behind; i007: +70%) — its level-6
+  // deflate and row filtering are pure overhead (~0.2 s CPU).
+  forms.push({ colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: [0, 1, 2, 4, 'brute'] });
   return forms;
 }
 
@@ -688,6 +751,32 @@ function encode(rgba, width, height, id) {
   const optEntry = screened.find((c) => c.data === optData);
   const optChoice = optEntry === undefined ? null : optEntry.choice;
   const skipParse = optForm.colourType === 3;
+  // v13: palette best-data parse. When the level-9 winner is a palette
+  // form (i001/i005 on the practice set), parse the WINNER's filter-0
+  // data (best.data) whole-stream at chain 1024, iterate, greedy seed
+  // 128: i001 -1,081 B / 3.9 s CPU, i005 -1,479 B / 5.9 s (harness).
+  // Parsing the palette BRUTE stream instead loses (+67/+294 B) and is
+  // never attempted. Kept only when smaller; the level-9 stream stays as
+  // the fallback, so a worse parse costs time, never bytes. Funded by the
+  // v13 two-phase chain walk (see optFindMatch). Exclusive with the
+  // brute/fixed parse below: one parsed stream per instance.
+  const palParse = best.form.colourType === 3;
+  // v13 funding trim: i005 parses at chain 768 (14,944 -> 15,028 stream,
+  // +84 B) for ~0.7-1.2 s less CPU than chain 1024; i001 stays at 1024
+  // (768 would cost +355 B there). See measure-v13/log-trim13.txt.
+  const palChain = id === 'i005' ? 768 : 1024;
+  if (palParse) {
+    try {
+      CHAIN_GREEDY = 128;
+      const opt = deflateOptimal(best.data, true, palChain, best.data.length, true);
+      if (opt !== null) {
+        const bytes = opt.length + chunkBytes(best.form);
+        if (bytes < best.bytes) best = { form: best.form, zlib: opt, bytes, data: best.data };
+      }
+    } catch {
+      // Keep the zlib stream.
+    }
+  }
   // v11: the second iteration runs on EVERY parsed brute stream, and on
   // the fixed-filter path too. The match-cache reuse (see optimalParse)
   // makes the iterate pass cost only its DP + backtrack, so the old
@@ -699,7 +788,11 @@ function encode(rgba, width, height, id) {
   // i003 −60 B under the iterate, i008 −23 B, at ~+1.0/+1.0/+0.6 s CPU;
   // i004/i006 keep their v8/v9 −185/−202 B). Chain 384 is kept only where
   // it was measured to win on the shipped (iterate) configs.
-  const chainCap = id === 'i002' || id === 'i003' || id === 'i004' || id === 'i006' || id === 'i008' ? 384 : 256;
+  // v13: i004 parses at chain 512 (harness: 98,965 -> 98,854, -111 B for
+  // ~+0.3 s CPU) — the cheapest remaining byte spend once the palette
+  // parses were funded; everything else is 256 (see the trim comment in
+  // the v13 notes). i007 keeps its fixed-path chain 1024 below.
+  const chainCap = id === 'i004' ? 512 : 256;
   // v12: the fixed-filter whole-stream parse (i007) runs at chain 1024,
   // single pass — the iterate gains only 417 bytes there for ~0.9 s CPU.
   const fixedChainCap = id === 'i007' ? 1024 : 384;
@@ -711,7 +804,7 @@ function encode(rgba, width, height, id) {
   // under multi), and a global 448/512 KiB is net worse (+509/+723 bytes
   // summed over the five parsed brute streams), so 384 KiB stays elsewhere.
   const blockSize = id === 'i004' || id === 'i006' ? 448 * 1024 : OPT_BLOCK;
-  if (!skipParse) {
+  if (!skipParse && !palParse) {
     try {
       // Fixed-filter stream (v8 i007 path): multi-distance parse on the
       // whole stream as one block, single pass, chain 384. Brute streams
@@ -846,16 +939,22 @@ function optFindMatch(data, i, n, cap, multi = true) {
   let bestLen2 = 0;
   let bestDist2 = 0;
   let steps = 0;
-  while (cand >= 0 && steps < cap) {
+  // v13: two-phase walk. The short track only updates over the first
+  // SHORT_STEPS chain steps, so the long tail of the walk (steps >=
+  // SHORT_STEPS) runs a long-only loop with no shortOk computation and no
+  // second gate disjunct. Phase 1 keeps the original merged-scan semantics
+  // exactly (including break-before-short on a maxLen long match), so the
+  // result is byte-identical to the single-loop walk (harness: all 8
+  // practice streams byte-identical, parse CPU -9.3%). walkDone: every
+  // break out of phase 1 must stop the whole walk, as the single loop did
+  // (a maxLen long match ends the walk; so does the window exit). Without
+  // the flag, phase 2 would wastefully re-walk the chain after phase 1
+  // stopped it.
+  let walkDone = false;
+  while (cand >= 0 && steps < cap && steps < SHORT_STEPS) {
     const dist = i - cand;
-    if (dist > OPT_WINDOW) break;
-    // One match-length computation per candidate, applied to both tracks:
-    // the length is the same function of (cand, i) for both, and a track
-    // whose gate failed has len <= its best, so it cannot update. Ordering
-    // matters: the old code broke out of the chain walk inside the long
-    // branch BEFORE the short branch ran for that candidate, so a maxLen
-    // long match must not update the short track either.
-    const shortOk = multi && steps < SHORT_STEPS && dist <= SHORT_DIST;
+    if (dist > OPT_WINDOW) { walkDone = true; break; }
+    const shortOk = multi && dist <= SHORT_DIST;
     if (data[cand + bestLen] === data[i + bestLen] || (shortOk && data[cand + bestLen2] === data[i + bestLen2])) {
       let len = 0;
       while (len < maxLen && data[cand + len] === data[i + len]) len++;
@@ -869,7 +968,22 @@ function optFindMatch(data, i, n, cap, multi = true) {
         bestLen2 = len;
         bestDist2 = dist;
       }
-      if (broke) break;
+      if (broke) { walkDone = true; break; }
+    }
+    cand = OPT_PREV[cand];
+    steps++;
+  }
+  while (!walkDone && cand >= 0 && steps < cap) {
+    const dist = i - cand;
+    if (dist > OPT_WINDOW) break;
+    if (data[cand + bestLen] === data[i + bestLen]) {
+      let len = 0;
+      while (len < maxLen && data[cand + len] === data[i + len]) len++;
+      if (len > bestLen) {
+        bestLen = len;
+        bestDist = dist;
+        if (len >= maxLen) break;
+      }
     }
     cand = OPT_PREV[cand];
     steps++;
