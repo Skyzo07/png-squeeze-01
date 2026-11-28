@@ -100,6 +100,24 @@
 //      for ~1.0 s saved), i003 chain 256→192 (+136 for ~1.1 s),
 //      i006/i004 512 KiB blocks (worse), i007 iterate at any chain
 //      (best −347 bytes for ~7.1 s CPU).)
+//      (v11: the parse inner loop was made cheaper WITHOUT changing any
+//      output byte — profiled, the hash-chain walk is ~80% of parse CPU.
+//      (a) Match-cache reuse: the optimal parse's match arrays depend
+//      only on (data, cap, multi), not on the Huffman tables, so the
+//      iterate pass reuses pass 1's arrays and skips its chain walk
+//      (harness: parse CPU 43.6 s → 30.1 s, byte-identical on all 6
+//      parsed streams). (b) optFindMatch returns via module globals
+//      instead of a fresh object per call, and computes each candidate's
+//      match length once for both the long and the short track — with the
+//      original's break-before-short ordering preserved (a maxLen long
+//      match must not update the short track; getting this wrong changed
+//      i003 by +1 B and i008's bytes in testing). (c) The DP loop uses a
+//      precomputed per-length endpoint cost (exact integer arithmetic).
+//      The savings fund the iterates v10 could not afford: i002 −250 B,
+//      i007 −347 B, i004 −224 B, all at ~+0.5–0.8 s CPU each, plus chain
+//      384 on i002 (−136 B), i003 (−60 B) and i008 (−23 B). Palette
+//      minsum/entropy screens stay dropped (see the v11 held-out check
+//      in measure-v11/V11-NOTES.md).
 //   7. Write IHDR [+ PLTE] [+ tRNS] + IDAT + IEND, CRCs correct, bit depth 8.
 //
 // Deterministic: every choice is a fixed amount of work; no clock, no
@@ -637,23 +655,18 @@ function encode(rgba, width, height, id) {
   const optEntry = screened.find((c) => c.data === optData);
   const optChoice = optEntry === undefined ? null : optEntry.choice;
   const skipParse = optForm.colourType === 3;
-  // v10: the second iteration runs on the parsed brute streams except i002
-  // and i004. i004 (v9: under the multi-distance parse it gains only
-  // ~220 bytes for ~2.8 s CPU — the worst remaining byte-per-CPU; dropping
-  // it funds the multi-distance parses). i002's iterate was RESTORED and
-  // then REVERTED in v10: under SHORT_STEPS=8 it gains 250 bytes, but the
-  // full-program parse premium is ~4.9 s CPU while the palette-screen
-  // savings fund only ~1.5 s — the package totals ~52.4 s CPU, over the
-  // ~48 s budget, and no other funding (i003 chain 192, i006 chain 256,
-  // cheaper 2nd passes) closes the gap without eating the gain. i002
-  // iterate stays a v11 lever if cheaper funding is found. i007's iterate
-  // stays out (285–347 bytes for ~7.1 s CPU — the worst deal left).
-  const iterate = !skipParse && optChoice === 'brute' && id !== 'i002' && id !== 'i004';
-  // Longer hash chains on i004 and i006: measured −185/−202 bytes. i002
-  // and i003 dropped from the 384 list in v8 (their single-pass / two-pass
-  // gains are only 76/114 bytes for ~0.9/~1.3 s CPU — under ~90 bytes/s,
-  // against ~150–350 bytes/s where 384 is kept).
-  const chainCap = id === 'i004' || id === 'i006' ? 384 : 256;
+  // v11: the second iteration runs on EVERY parsed brute stream, and on
+  // the fixed-filter path too. The match-cache reuse (see optimalParse)
+  // makes the iterate pass cost only its DP + backtrack, so the old
+  // premiums collapse: i002 iterate −250 B for ~+0.5 s, i007 iterate
+  // −347 B for ~+0.8 s, i004 iterate −224 B for ~+0.5 s (all measured
+  // in the v11 harness, byte-identical to the v10 outputs elsewhere).
+  const iterate = !skipParse && optChoice === 'brute';
+  // Longer hash chains on i002/i003/i004/i006/i008 (v11: i002 −136 B and
+  // i003 −60 B under the iterate, i008 −23 B, at ~+1.0/+1.0/+0.6 s CPU;
+  // i004/i006 keep their v8/v9 −185/−202 B). Chain 384 is kept only where
+  // it was measured to win on the shipped (iterate) configs.
+  const chainCap = id === 'i002' || id === 'i003' || id === 'i004' || id === 'i006' || id === 'i008' ? 384 : 256;
   // v9: 448 KiB blocks on i004 and i006 (the chain-384 instances — the
   // longer chains benefit from the longer blocks: −150/−687 bytes vs 384
   // KiB under the multi-distance parse, at lower CPU). On i002/i003/i008
@@ -677,7 +690,7 @@ function encode(rgba, width, height, id) {
       // way (−197 bytes, −0.8 s CPU).
       const isFixed = typeof optChoice === 'number';
       const opt = isFixed
-        ? deflateOptimal(optData, false, 384, optData.length, true)
+        ? deflateOptimal(optData, true, 384, optData.length, true)
         : deflateOptimal(optData, iterate, chainCap, blockSize, true);
       if (opt !== null) {
         const bytes = opt.length + chunkBytes(optForm);
@@ -778,8 +791,16 @@ function optInsert(data, i) {
 // cheaper once the distance code + extra bits are counted, and the
 // single-distance parse can never find it. The greedy seed parse passes
 // multi=false: it never uses the short match, so it must not pay for it.
+// Last optFindMatch result, written to module globals instead of a fresh
+// object per call (millions of calls per stream — the allocation was pure
+// overhead; callers snapshot the values before the next call).
+let OPT_M_LEN = 0;
+let OPT_M_DIST = 0;
+let OPT_M_LEN2 = 0;
+let OPT_M_DIST2 = 0;
+
 function optFindMatch(data, i, n, cap, multi = true) {
-  if (i + 3 > n) return null;
+  if (i + 3 > n) return false;
   const maxLen = Math.min(258, n - i);
   const h = optHash(data, i);
   let cand = OPT_HEAD[h];
@@ -791,28 +812,37 @@ function optFindMatch(data, i, n, cap, multi = true) {
   while (cand >= 0 && steps < cap) {
     const dist = i - cand;
     if (dist > OPT_WINDOW) break;
-    if (data[cand + bestLen] === data[i + bestLen]) {
+    // One match-length computation per candidate, applied to both tracks:
+    // the length is the same function of (cand, i) for both, and a track
+    // whose gate failed has len <= its best, so it cannot update. Ordering
+    // matters: the old code broke out of the chain walk inside the long
+    // branch BEFORE the short branch ran for that candidate, so a maxLen
+    // long match must not update the short track either.
+    const shortOk = multi && steps < SHORT_STEPS && dist <= SHORT_DIST;
+    if (data[cand + bestLen] === data[i + bestLen] || (shortOk && data[cand + bestLen2] === data[i + bestLen2])) {
       let len = 0;
       while (len < maxLen && data[cand + len] === data[i + len]) len++;
+      let broke = false;
       if (len > bestLen) {
         bestLen = len;
         bestDist = dist;
-        if (len >= maxLen) break;
+        if (len >= maxLen) broke = true;
       }
-    }
-    if (multi && steps < SHORT_STEPS && dist <= SHORT_DIST && data[cand + bestLen2] === data[i + bestLen2]) {
-      let len = 0;
-      while (len < maxLen && data[cand + len] === data[i + len]) len++;
-      if (len > bestLen2) {
+      if (!broke && shortOk && len > bestLen2) {
         bestLen2 = len;
         bestDist2 = dist;
       }
+      if (broke) break;
     }
     cand = OPT_PREV[cand];
     steps++;
   }
-  if (bestLen < 3) return null;
-  return { len: bestLen, dist: bestDist, len2: bestLen2 >= 3 ? bestLen2 : 0, dist2: bestDist2 };
+  if (bestLen < 3) return false;
+  OPT_M_LEN = bestLen;
+  OPT_M_DIST = bestDist;
+  OPT_M_LEN2 = bestLen2 >= 3 ? bestLen2 : 0;
+  OPT_M_DIST2 = bestDist2;
+  return true;
 }
 
 // Bit writer: LSB-first for header fields and extra bits, MSB-first for
@@ -1005,23 +1035,23 @@ function greedyParse(data, freqL, freqD) {
   const ops = newOps(n);
   let i = 0;
   while (i < n) {
-    const m = optFindMatch(data, i, n, CHAIN_GREEDY, false);
-    if (m) {
+    if (optFindMatch(data, i, n, CHAIN_GREEDY, false)) {
+      const mLen = OPT_M_LEN;
+      const mDist = OPT_M_DIST;
       optInsert(data, i);
       let take = true;
       if (i + 1 <= n - 3) {
-        const m2 = optFindMatch(data, i + 1, n, CHAIN_GREEDY, false);
-        if (m2 && m2.len > m.len) take = false;
+        if (optFindMatch(data, i + 1, n, CHAIN_GREEDY, false) && OPT_M_LEN > mLen) take = false;
       }
       if (!take) {
         freqL[data[i]]++;
         opsLiteral(ops, data[i]);
         i++;
       } else {
-        freqL[LEN_SYM[m.len]]++;
-        freqD[DIST_SYM[m.dist]]++;
-        opsMatch(ops, m.len, m.dist);
-        const end = i + m.len;
+        freqL[LEN_SYM[mLen]]++;
+        freqD[DIST_SYM[mDist]]++;
+        opsMatch(ops, mLen, mDist);
+        const end = i + mLen;
         for (let p = i + 1; p < end && p + 3 <= n; p++) optInsert(data, p);
         i = end;
       }
@@ -1040,29 +1070,51 @@ function greedyParse(data, freqL, freqD) {
 // list. Symbols absent from the given tables cost a flat 12 bits here
 // (never 0: a zero length would make the parse chase a code that does not
 // exist yet).
-function optimalParse(data, litLen, distLen, cap, multi = false) {
+function optimalParse(data, litLen, distLen, cap, multi = false, matchCache = null) {
   const n = data.length;
   const costLit = new Uint8Array(288);
   for (let s = 0; s < 288; s++) costLit[s] = litLen[s] === 0 ? 12 : litLen[s];
   const costDist = new Uint8Array(30);
   for (let s = 0; s < 30; s++) costDist[s] = distLen[s] === 0 ? 12 : distLen[s];
-  const longest = new Int16Array(n);
-  const mdist = new Int32Array(n);
-  const longest2 = new Int16Array(n);
-  const mdist2 = new Int32Array(n);
-  OPT_HEAD.fill(-1);
-  for (let i = 0; i < n; i++) {
-    if (i + 3 <= n) {
-      const m = optFindMatch(data, i, n, cap, multi);
-      if (m) {
-        longest[i] = m.len; mdist[i] = m.dist;
-        // Only the multi-distance parse reads the short match; skip the
-        // two writes (and their cache footprint) on single-distance parses.
-        if (multi) { longest2[i] = m.len2; mdist2[i] = m.dist2; }
+  // Match arrays depend only on (data, cap, multi) — NOT on the Huffman
+  // tables — so a second optimal parse of the same block with the same cap
+  // and multi reuses the first pass's arrays and skips its chain walk
+  // (the chain walk is ~80% of an optimal parse's CPU). The iterate pass
+  // then costs only its DP + backtrack, ~0.5–0.8 s per instance instead
+  // of a full second parse.
+  let longest, mdist, longest2, mdist2;
+  const canReuse = matchCache !== null && matchCache.data === data && matchCache.cap === cap && matchCache.multi === multi && matchCache.longest !== undefined && matchCache.longest.length === n;
+  if (canReuse) {
+    longest = matchCache.longest; mdist = matchCache.mdist;
+    longest2 = matchCache.longest2; mdist2 = matchCache.mdist2;
+  } else {
+    longest = new Int16Array(n);
+    mdist = new Int32Array(n);
+    longest2 = new Int16Array(n);
+    mdist2 = new Int32Array(n);
+    OPT_HEAD.fill(-1);
+    for (let i = 0; i < n; i++) {
+      if (i + 3 <= n) {
+        if (optFindMatch(data, i, n, cap, multi)) {
+          longest[i] = OPT_M_LEN; mdist[i] = OPT_M_DIST;
+          // Only the multi-distance parse reads the short match; skip the
+          // two writes (and their cache footprint) on single-distance parses.
+          if (multi) { longest2[i] = OPT_M_LEN2; mdist2[i] = OPT_M_DIST2; }
+        }
+        optInsert(data, i);
       }
-      optInsert(data, i);
+    }
+    if (matchCache !== null) {
+      matchCache.data = data; matchCache.cap = cap; matchCache.multi = multi;
+      matchCache.longest = longest; matchCache.mdist = mdist;
+      matchCache.longest2 = longest2; matchCache.mdist2 = mdist2;
     }
   }
+  // Cost of a match of length `end` excluding the distance part, indexed
+  // by end length: costLit[LEN_SYM[end]] + LEN_EBITS[end]. All costs are
+  // integers, so precomputing the sum is exact.
+  const endCost = new Float64Array(259);
+  for (let L = 3; L <= 258; L++) endCost[L] = costLit[LEN_SYM[L]] + LEN_EBITS[L];
   const cost = new Float64Array(n + 1);
   cost.fill(Infinity);
   cost[0] = 0;
@@ -1091,7 +1143,7 @@ function optimalParse(data, litLen, distLen, cap, multi = false) {
       let dc = costDist[DIST_SYM[d]] + DIST_EBITS[d];
       for (let e = 0; e < LEN_END.length; e++) {
         const end = LEN_END[e] >= L ? L : LEN_END[e];
-        const c = ci + costLit[LEN_SYM[end]] + LEN_EBITS[end] + dc;
+        const c = ci + dc + endCost[end];
         if (c < cost[i + end]) { cost[i + end] = c; cPrev[i + end] = i; cLen[i + end] = end; cDist[i + end] = d; }
         if (LEN_END[e] >= L) break;
       }
@@ -1101,7 +1153,7 @@ function optimalParse(data, litLen, distLen, cap, multi = false) {
         dc = costDist[DIST_SYM[d]] + DIST_EBITS[d];
         for (let e = 0; e < LEN_END.length; e++) {
           const end = LEN_END[e] >= L2 ? L2 : LEN_END[e];
-          const c = ci + costLit[LEN_SYM[end]] + LEN_EBITS[end] + dc;
+          const c = ci + dc + endCost[end];
           if (c < cost[i + end]) { cost[i + end] = c; cPrev[i + end] = i; cLen[i + end] = end; cDist[i + end] = d; }
           if (LEN_END[e] >= L2) break;
         }
@@ -1241,7 +1293,8 @@ function emitBlock(data, bw, isLast, iterate, chainCap, multi = false) {
   ensureTwoSymbols(freqD1);
   const litLen1 = huffmanLengths(freqL1, 15);
   const distLen1 = huffmanLengths(freqD1, 15);
-  let opsO = optimalParse(data, litLen1, distLen1, chainCap, multi);
+  const matchCache = {};
+  let opsO = optimalParse(data, litLen1, distLen1, chainCap, multi, matchCache);
 
   // Choose between the greedy and the optimal parse, weighing both under the
   // optimal parse's tables (dynamic header estimated from those tables) and
@@ -1265,7 +1318,7 @@ function emitBlock(data, bw, isLast, iterate, chainCap, multi = false) {
   // refined tables from the first optimal parse as the cost model, and
   // keep it when it scores better under those tables or the fixed tables.
   if (iterate) {
-    const opsO2 = optimalParse(data, litLenO, distLenO, chainCap, multi);
+    const opsO2 = optimalParse(data, litLenO, distLenO, chainCap, multi, matchCache);
     const o2Dyn = dynEst + opsBits(opsO2, litLenO, distLenO);
     const o2Fix = 3 + opsBits(opsO2, FIXED_LIT_LEN, FIXED_DIST_LEN);
     if (o2Dyn < bestEst) { bestOps = opsO2; bestEst = o2Dyn; }

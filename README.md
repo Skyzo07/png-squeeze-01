@@ -40,18 +40,21 @@ Per image, in order:
    when it screened within 10% of the best — is re-encoded with a
    from-scratch optimal-parsing deflate (greedy lazy LZ77 parse for
    initial Huffman frequencies, then one shortest-path optimal parse over
-   literal costs and length-code endpoints, hash chains capped at 256 for
-   the optimal parse (384 on i004 and i006, where longer chains measure
-   better) and 64 for the greedy seed, dynamic or fixed Huffman blocks
+   literal costs and length-code endpoints, hash chains capped at 384 for
+   the optimal parse (256 on i001/i005/i007's palette forms, where the
+   parse is skipped anyway) and 64 for the greedy seed, dynamic or fixed Huffman blocks
    per 384 KiB (448 KiB on i004 and i006, where the longer chains benefit
    from longer blocks), Huffman lengths capped by rebuilding from
    scaled-down frequencies). The parse is skipped on palette forms (on
-   the practice set every palette parse lost bytes); on a parsed brute
-   stream it runs a second iteration with the refined Huffman tables as
-   the cost model (except i002, where the refinement gains 250 bytes for
-   ~4.9 s CPU in the full program — measured in v10 and not shipped — and
-   i004, where under the multi-distance parse it gains only ~200 bytes
-   for ~2.9 s CPU). The parse is
+   the practice set every palette parse lost bytes); on a parsed stream
+   it runs a second iteration with the refined Huffman tables as
+   the cost model — v11 made the iterate cheap by reusing the first
+   pass's match arrays (they depend only on the data, the chain cap and
+   the multi flag, not on the Huffman tables), so the second pass costs
+   only its DP + backtrack (~0.5–0.8 s per instance instead of a full
+   second parse), and the iterates v10 could not afford now ship:
+   i002 −250 B, i007 −347 B vs v9 (−280 B vs the v10 shipped stream),
+   i004 −224 B. The parse is
    multi-distance: besides the longest match it also tries the longest
    match within distance 512 (which is what zlib level 9 was beating the
    single-distance parse on), with the short match tracked only over the
@@ -60,10 +63,17 @@ Per image, in order:
    i006 iterate is +11 worse), so 8 is the single global value. A
    fixed-filter, non-palette stream gets its own
    parse instead: multi-distance on the whole stream as one block,
-   single pass, chain 384 — this is what finally wins i007's filter-0
-   stream (−679 bytes vs level 9 in v8, a further −197 in v9). The
+   chain 384, with the second iteration too — this is what finally wins i007's filter-0
+   stream (−679 bytes vs level 9 in v8, a further −197 in v9, a further
+   −280 in v11 from the iterate). The
    optimal stream is inflated back and compared byte for byte; anything
-   off falls back to zlib.
+   off falls back to zlib. The parse inner loop itself was also made
+   cheaper in v11 without changing any output byte: the match finder
+   returns via module globals instead of a fresh object per call,
+   computes each candidate's match length once for both the long and
+   the short track, and the DP loop uses a precomputed per-length
+   endpoint cost — harness parse CPU fell from ~43.6 s to ~30.2 s at
+   byte-identical outputs on all six parsed streams.
 6. **Write** `IHDR [+ PLTE] [+ tRNS] + IDAT + IEND`, CRCs correct, bit depth
    8, one zlib stream.
 
@@ -73,8 +83,19 @@ environment, no randomness — so two runs write byte-identical output.
 ## Measured (direct runs + the kit's sealed scorer, practice set; `grade-local`
 times out on the throttled dev VM, so the scorer was run directly as v3/v4 did)
 
-- **Score 729,575** (v10: 729,575; v9: 729,319; v8: 723,048; v7: 722,660; v6: 722,366; v5: 722,013; v4: 721,873; v3: 719,535; v2: 717,828; baseline fixed-paeth 1.0.0: 420,399 on the
-  same set) — v10 is a funding swap, not a new search: SHORT_STEPS 16→8
+- **Score 730,809** (v11: 730,809; v10: 729,575; v9: 729,319; v8: 723,048; v7: 722,660; v6: 722,366; v5: 722,013; v4: 721,873; v3: 719,535; v2: 717,828; baseline fixed-paeth 1.0.0: 420,399 on the
+  same set) — v11 is a cheaper parse funding the iterates: match-cache
+  reuse across the two optimal parses, an allocation-free merged
+  long/short match scan, and a precomputed DP endpoint cost cut harness
+  parse CPU from ~43.6 s to ~30.2 s at byte-identical outputs, funding
+  the i002 iterate (−250 B), i007 iterate (−280 B vs the v10 shipped
+  stream), i004 iterate (−224 B) and chain 384 on i002 (−136 B),
+  i003 (−60 B) and i008 (−23 B) — net −973 bytes on the practice set.
+  The palette minsum/entropy screen drop was re-checked on a held-out
+  set drawn from a different drand round (33483413): the heuristic
+  candidates never win a screen and never reach the level-9 top 3 there
+  either (closest: i008 f1:entropy, 4th at +5.9%), so the drop stays.
+  v10 is a funding swap, not a new search: SHORT_STEPS 16→8
   (−213 bytes on the shipped configs) plus dropping the palette
   minsum/entropy screens (−1.5 s CPU for zero bytes on practice), for a
   net −213 bytes at the same ~47 s CPU. v9 extends v8's multi-distance parse from the fixed-filter
@@ -105,11 +126,11 @@ times out on the throttled dev VM, so the scorer was run directly as v3/v4 did)
   wash), i006 chain 384→256 (+157 bytes for ~1.0 s saved), i003 chain
   256→192 (+136 for ~1.1 s), i006/i004 512 KiB blocks (worse), and the
   i007 iterate at any chain (best −347 bytes for ~7.1 s CPU).
-- Per instance (points): i001 718.4, i002 729.9, i003 731.3, i004 734.7,
-  i005 742.3, i006 730.5, i007 711.7, i008 737.9 — all 8 answered, passed
+- Per instance (points): i001 718.4, i002 734.6, i003 731.7, i004 736.0,
+  i005 742.3, i006 730.5, i007 714.6, i008 738.5 — all 8 answered, passed
   = 1, every instance pixel-exact; lowest instance still i007.
-- Runtime ≈ 47.2 s of CPU per full set on the dev machine (v9: 47.1 s; two
-  runs: 47.22 s / 46.67 s); the grading server's wall budget
+- Runtime ≈ 39.1–41.4 s of CPU per full set on the dev machine (v10:
+  47.2 s; two runs: 39.09 s / 41.43 s); the grading server's wall budget
   is 60 s (v2 measured ≈ 24 s there)
 - Two executions reproduce byte for byte (determinism checked directly;
   the kit's own scorer confirms every instance pixel-exact)
