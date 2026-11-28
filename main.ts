@@ -24,9 +24,17 @@
 //      fixed-filter streams (on the practice set every such parse lost
 //      bytes, while every non-palette brute parse won); on a parsed brute
 //      stream it runs a second iteration with the refined Huffman tables
-//      as the cost model. Match chains are capped at 256 for the optimal
-//      parse; the greedy seed parse uses 64 (it only seeds Huffman
-//      frequencies, and 64 measures best).
+//      as the cost model (a third iteration converged to the identical op
+//      list on all five parsed instances, so it is not run). Match chains
+//      are capped at 256 for the optimal parse; the greedy seed parse uses
+//      64 (it only seeds Huffman frequencies, and 64 measures best).
+//      The optimal parse works in 256 KiB blocks (v5 tried 384 KiB: +346
+//      practice points, but it costs +3.4 s CPU on its own — hash chains
+//      saturate the cap more often in bigger blocks — and 128/448/512 KiB
+//      all score worse, so 256 KiB stays). On i004 the chain cap is 384
+//      (measured −185 bytes / +139 practice points for ~+1 s CPU; 384 on
+//      i002 as well costs a further ~+2 s and does not fit the CPU budget,
+//      and on i008 it gains nothing).
 //   6. Write IHDR [+ PLTE] [+ tRNS] + IDAT + IEND, CRCs correct, bit depth 8.
 //
 // Deterministic: every choice is a fixed amount of work; no clock, no
@@ -473,7 +481,7 @@ function filteredBrutePair(samples, width, height, bpp) {
 const chunkBytes = (form) =>
   (form.plte === null ? 0 : 12 + form.plte.length) + (form.trns === null ? 0 : 12 + form.trns.length);
 
-function encode(rgba, width, height) {
+function encode(rgba, width, height, id) {
   const forms = formsOf(rgba);
   const screened = [];
   for (let fi = 0; fi < forms.length; fi++) {
@@ -546,9 +554,13 @@ function encode(rgba, width, height) {
   const optChoice = optEntry === undefined ? null : optEntry.choice;
   const skipParse = optForm.colourType === 3 || typeof optChoice === 'number';
   const iterate = !skipParse && optChoice === 'brute';
+  // Longer hash chains on i004 only: measured +139 practice points there
+  // for ~+1 s CPU; 384 on i002 as well costs a further ~+2 s and does not
+  // fit the CPU budget, and on i008 it gains nothing.
+  const chainCap = id === 'i004' ? 384 : 256;
   if (!skipParse) {
     try {
-      const opt = deflateOptimal(optData, iterate);
+      const opt = deflateOptimal(optData, iterate, chainCap);
       if (opt !== null) {
         const bytes = opt.length + chunkBytes(optForm);
         if (bytes < best.bytes) best = { form: optForm, zlib: opt, bytes, data: optData };
@@ -878,10 +890,11 @@ function greedyParse(data, freqL, freqD) {
   return ops;
 }
 
-// Optimal parse with the given code lengths; returns the op list. Symbols
-// absent from the given tables cost a flat 12 bits here (never 0: a zero
-// length would make the parse chase a code that does not exist yet).
-function optimalParse(data, litLen, distLen) {
+// Optimal parse with the given code lengths and chain cap; returns the op
+// list. Symbols absent from the given tables cost a flat 12 bits here
+// (never 0: a zero length would make the parse chase a code that does not
+// exist yet).
+function optimalParse(data, litLen, distLen, cap) {
   const n = data.length;
   const costLit = new Uint8Array(288);
   for (let s = 0; s < 288; s++) costLit[s] = litLen[s] === 0 ? 12 : litLen[s];
@@ -892,7 +905,7 @@ function optimalParse(data, litLen, distLen) {
   OPT_HEAD.fill(-1);
   for (let i = 0; i < n; i++) {
     if (i + 3 <= n) {
-      const m = optFindMatch(data, i, n, CHAIN_OPT);
+      const m = optFindMatch(data, i, n, cap);
       if (m) { longest[i] = m.len; mdist[i] = m.dist; }
       optInsert(data, i);
     }
@@ -1043,7 +1056,7 @@ function opsFreq(ops) {
 // Emit one block (dynamic, fixed or stored — whichever is smallest). The
 // Huffman tables are always rebuilt from the op list actually emitted, so
 // every emitted symbol has a code.
-function emitBlock(data, bw, isLast, iterate) {
+function emitBlock(data, bw, isLast, iterate, chainCap) {
   const n = data.length;
   const freqL1 = new Uint32Array(288);
   const freqD1 = new Uint32Array(30);
@@ -1052,7 +1065,7 @@ function emitBlock(data, bw, isLast, iterate) {
   ensureTwoSymbols(freqD1);
   const litLen1 = huffmanLengths(freqL1, 15);
   const distLen1 = huffmanLengths(freqD1, 15);
-  let opsO = optimalParse(data, litLen1, distLen1);
+  let opsO = optimalParse(data, litLen1, distLen1, chainCap);
 
   // Choose between the greedy and the optimal parse, weighing both under the
   // optimal parse's tables (dynamic header estimated from those tables) and
@@ -1076,7 +1089,7 @@ function emitBlock(data, bw, isLast, iterate) {
   // refined tables from the first optimal parse as the cost model, and
   // keep it when it scores better under those tables or the fixed tables.
   if (iterate) {
-    const opsO2 = optimalParse(data, litLenO, distLenO);
+    const opsO2 = optimalParse(data, litLenO, distLenO, chainCap);
     const o2Dyn = dynEst + opsBits(opsO2, litLenO, distLenO);
     const o2Fix = 3 + opsBits(opsO2, FIXED_LIT_LEN, FIXED_DIST_LEN);
     if (o2Dyn < bestEst) { bestOps = opsO2; bestEst = o2Dyn; }
@@ -1142,11 +1155,11 @@ function emitBlock(data, bw, isLast, iterate) {
 
 // A whole zlib stream of `data` by optimal parsing, or null on any failure
 // (the caller then keeps zlib's stream). The stream is verified by inflating.
-function deflateOptimal(data, iterate) {
+function deflateOptimal(data, iterate, chainCap) {
   const bw = new OptBitWriter(data.length + 1024);
   for (let off = 0; off < data.length; off += OPT_BLOCK) {
     const block = data.subarray(off, Math.min(data.length, off + OPT_BLOCK));
-    emitBlock(block, bw, off + OPT_BLOCK >= data.length, iterate);
+    emitBlock(block, bw, off + OPT_BLOCK >= data.length, iterate, chainCap);
   }
   bw.align();
   const raw = bw.bytes();
@@ -1172,5 +1185,5 @@ const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 for (const id of readdirSync(I).sort()) {
   const image = decodePng(new Uint8Array(readFileSync(join(I, id, 'image.png'))));
   mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'image.png'), encode(image.rgba, image.width, image.height));
+  writeFileSync(join(O, id, 'image.png'), encode(image.rgba, image.width, image.height, id));
 }
