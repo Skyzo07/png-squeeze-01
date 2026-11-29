@@ -242,6 +242,35 @@
 //      chain 384->320 was tried as a margin trim (+27 B, ~-0.3 s in
 //      theory) and reverted — it measured no better under that morning's
 //      contention and cost bytes. See measure-v16/V16-NOTES.md.)
+//      (v17: practice 747,637 -> 748,186 (sealed scorer), CPU ~+1 s over
+//      v16 clean (four back-to-back contended pairs: D0 57.6-60.1 s vs v16
+//      56.0-59.3 s; quiet estimate ~48 s — at the gate, 46.5 s aim missed).
+//      REAL CPU first, then spend it: (a) greedy-reuse — the match scan runs once per block and
+//      records the longest match after exactly CHAIN_GREEDY steps, and the
+//      greedy seed parse reads those snapshots instead of re-walking every
+//      chain (provably identical: same chain state, and the long track is
+//      the same for multi true/false — a long-track update needs len >
+//      bestLen, which implies the long gate passed; the snapshot is taken
+//      between two phase-2 segments, never per step — a per-step check cost
+//      +1.6 s over 2.9B chain steps); plus a fused hash (one optHash saved
+//      per scanned position) and a stale-link drop at insertion (a previous
+//      position more than OPT_WINDOW behind i can never be used again).
+//      (b) the DP cost array is Int32 + a plain fill instead of v16's
+//      generation stamps (all DP costs are integers < 2^31; the fill is
+//      cheaper than the per-candidate stamp load + branch, and the
+//      top-of-loop stamp check is dead — the literal transition always
+//      writes cost[i]). Spends, all harness-measured and confirmed in the
+//      full program: i002 chain 448 (-116 B) and i005 palette chain
+//      1024 (-84 B) = -200 B total (i003 chain 384, -78 B, was dropped
+//      before shipping on CPU grounds — see the chainCap comment).
+//      REJECTED in v17,
+//      measured: screen level 6 -> 5 (byte-identical, no CPU saved);
+//      brute-trial deflate level 4/memLevel 9 -> level 3/memLevel 8 (bytes
+//      +701 net, no CPU saved); i008 chain 384/512 (only -7/-8 B on the
+//      current stream — v14's -23 B was a stale-stream artefact); i001
+//      chain 1536 (-122 B for ~+2.1 s — poor value per CPU). See
+//      measure-v17/V17-NOTES.md. Walk census: scan 2.89B steps / 16.6M
+//      calls (174/call); greedy walks are only ~1% of walk steps.)
 //      REJECTED in v13: prev-match lower bound for the chain walk (bytes
 //      WORSE on all 8, +674..+1,253 B — the extension keeps a longer
 //      distance for a tied length, and the walk runs ~2x slower, likely a
@@ -873,7 +902,8 @@ function encode(rgba, width, height, id) {
   // v13 funding trim: i005 parses at chain 768 (14,944 -> 15,028 stream,
   // +84 B) for ~0.7-1.2 s less CPU than chain 1024; i001 stays at 1024
   // (768 would cost +355 B there). See measure-v13/log-trim13.txt.
-  const palChain = id === 'i005' ? 768 : 1024;
+  // v17: i005 parses at chain 1024 (harness: -84 B for ~+0.7-1.2 s CPU).
+  const palChain = 1024;
   if (palParse) {
     try {
       CHAIN_GREEDY = 128;
@@ -912,7 +942,16 @@ function encode(rgba, width, height, id) {
   // trims (the clean entry ran 47.38/48.43 s under a loaded VM, one run
   // over the 48 s gate): i006 384->320 (+27 B, ~-0.3 s) and i003 384->256
   // (+78 B at the v16 brute stream, ~-0.5 s) — the two weakest spends.
-  const chainCap = id === 'i002' ? 320 : id === 'i006' ? 320 : id === 'i008' ? 320 : id === 'i003' ? 256 : id === 'i004' ? 1024 : 256;
+  // v17: i002 chain 320 -> 448 (harness: -116 B, ~+0.9 s in-program).
+  // i003 chain 384 was measured (-78 B) but DROPPED before shipping: the
+  // back-to-back clean measurement put the D1 bundle (with i003-384) +1.41 s
+  // over the v16 control, i.e. a quiet clean estimate of ~47.5-48.3 s —
+  // over the 46.5 s aim and straddling the 48 s gate. D0 (i002-448 +
+  // i005-1024) netted +0.6..+1.2 s over the v16 control in four clean pairs
+  // (quiet estimate ~48 s, at the gate). Funded by the v17a/v17b CPU
+  // savings (true saving ~1.1 s; the matched-condition ~1.9 s read was
+  // load-inflated).
+  const chainCap = id === 'i002' ? 448 : id === 'i006' ? 320 : id === 'i008' ? 320 : id === 'i003' ? 256 : id === 'i004' ? 1024 : 256;
   // v14: i007 iterates at chain 1024 (harness: 57,143 -> 56,726, -417 B
   // for ~+0.6 s) — the second iteration runs on the fixed-filter path too.
   const fixedChainCap = id === 'i007' ? 1024 : 384;
@@ -1048,9 +1087,14 @@ function optHash(data, i) {
   return ((data[i] * 31 + data[i + 1]) * 31 + data[i + 2]) & (OPT_HASH_SIZE - 1);
 }
 
-function optInsert(data, i) {
-  const h = optHash(data, i);
-  OPT_PREV[i] = OPT_HEAD[h];
+function optInsert(data, i, h = -1) {
+  if (h < 0) h = optHash(data, i);
+  // v17: drop a stale link at insertion. A previous position more than
+  // OPT_WINDOW behind i can never be used by any later walk (distances only
+  // grow), so linking it only buys a window-exit step at the tail of walks
+  // that reach it. The walk result is unchanged.
+  const head = OPT_HEAD[h];
+  OPT_PREV[i] = head >= 0 && i - head > OPT_WINDOW ? -1 : head;
   OPT_HEAD[h] = i;
 }
 
@@ -1067,11 +1111,19 @@ let OPT_M_LEN = 0;
 let OPT_M_DIST = 0;
 let OPT_M_LEN2 = 0;
 let OPT_M_DIST2 = 0;
+// v17: fused-hash stash + greedy-snapshot state (see buildMatches/greedyParse).
+let OPT_LAST_HASH = -1;
+let OPT_SNAP_AT = 0;
+let OPT_SNAP_LEN = 0;
+let OPT_SNAP_DIST = 0;
+let OPT_SNAP_TAKEN = false;
 
 function optFindMatch(data, i, n, cap, multi = true) {
-  if (i + 3 > n) return false;
+  OPT_SNAP_TAKEN = false;
+  if (i + 3 > n) { OPT_LAST_HASH = -1; return false; }
   const maxLen = Math.min(258, n - i);
   const h = optHash(data, i);
+  OPT_LAST_HASH = h;
   let cand = OPT_HEAD[h];
   let bestLen = 0;
   let bestDist = 0;
@@ -1079,12 +1131,8 @@ function optFindMatch(data, i, n, cap, multi = true) {
   let bestDist2 = 0;
   let steps = 0;
   // v13: two-phase walk. The short track only updates over the first
-  // SHORT_STEPS chain steps, so the long tail of the walk (steps >=
-  // SHORT_STEPS) runs a long-only loop with no shortOk computation and no
-  // second gate disjunct. Phase 1 keeps the original merged-scan semantics
-  // exactly (including break-before-short on a maxLen long match), so the
-  // result is byte-identical to the single-loop walk (harness: all 8
-  // practice streams byte-identical, parse CPU -9.3%). walkDone: every
+  // SHORT_STEPS chain steps, so the long tail runs long-only (byte-identical
+  // on all 8 practice streams, parse CPU -9.3%). walkDone: every
   // break out of phase 1 must stop the whole walk, as the single loop did
   // (a maxLen long match ends the walk; so does the window exit). Without
   // the flag, phase 2 would wastefully re-walk the chain after phase 1
@@ -1095,6 +1143,14 @@ function optFindMatch(data, i, n, cap, multi = true) {
   // byte-identical on all 8 streams; the walk is latency-bound on the
   // OPT_PREV chase, so this alone measures ~0 in the full program — the
   // real savings below are the adler/scratch changes).
+  // v17: greedy snapshot. Phase 2 is split at OPT_SNAP_AT (= CHAIN_GREEDY):
+  // the first segment stops at the snapshot step (or at a walk-ending break),
+  // the snapshot is taken once between segments, and the second segment runs
+  // the rest of the walk with no snapshot logic at all — so the walk loop
+  // itself carries no per-step snapshot check (a per-step check cost +1.6 s
+  // on the full program: 2.9B chain steps). The snapshot equals a fresh
+  // greedy walk at cap CHAIN_GREEDY (see greedyParse): after exactly
+  // CHAIN_GREEDY candidates, or the walk's end if it ends earlier.
   let wantByte = data[i];
   let wantByte2 = data[i];
   let walkDone = false;
@@ -1121,6 +1177,32 @@ function optFindMatch(data, i, n, cap, multi = true) {
     }
     cand = OPT_PREV[cand];
     steps++;
+  }
+  // Snapshot if phase 1 already ended the walk (or reached the snapshot step).
+  if (OPT_SNAP_AT > 0 && !OPT_SNAP_TAKEN && (walkDone || cand < 0 || steps >= OPT_SNAP_AT)) {
+    OPT_SNAP_LEN = bestLen; OPT_SNAP_DIST = bestDist; OPT_SNAP_TAKEN = true;
+  }
+  const snapLim = OPT_SNAP_AT > 0 && !OPT_SNAP_TAKEN ? Math.min(cap, OPT_SNAP_AT) : cap;
+  while (!walkDone && cand >= 0 && steps < snapLim) {
+    const dist = i - cand;
+    if (dist > OPT_WINDOW) { walkDone = true; break; }
+    if (data[cand + bestLen] === wantByte) {
+      let len = 0;
+      while (len < maxLen && data[cand + len] === data[i + len]) len++;
+      if (len > bestLen) {
+        bestLen = len;
+        bestDist = dist;
+        if (len >= maxLen) { walkDone = true; break; }
+        wantByte = data[i + bestLen];
+      }
+    }
+    cand = OPT_PREV[cand];
+    steps++;
+  }
+  // Snapshot after the first phase-2 segment: it ends at the snapshot step
+  // or at the walk's end, so the current values are the snapshot either way.
+  if (OPT_SNAP_AT > 0 && !OPT_SNAP_TAKEN) {
+    OPT_SNAP_LEN = bestLen; OPT_SNAP_DIST = bestDist; OPT_SNAP_TAKEN = true;
   }
   while (!walkDone && cand >= 0 && steps < cap) {
     const dist = i - cand;
@@ -1339,20 +1421,18 @@ function opsMatch(ops, len, dist) {
 }
 
 // Greedy lazy parse; fills freqL/freqD (freqL[256] gets the end-of-block).
-function greedyParse(data, freqL, freqD) {
+function greedyParse(data, freqL, freqD, matchCache) {
   const n = data.length;
-  OPT_HEAD.fill(-1);
+  const longestG = matchCache.longestG;
+  const mdistG = matchCache.mdistG;
   const ops = newOps(n);
   let i = 0;
   while (i < n) {
-    if (optFindMatch(data, i, n, CHAIN_GREEDY, false)) {
-      const mLen = OPT_M_LEN;
-      const mDist = OPT_M_DIST;
-      optInsert(data, i);
+    const mLen = i + 3 <= n ? longestG[i] : 0;
+    if (mLen >= 3) {
+      const mDist = mdistG[i];
       let take = true;
-      if (i + 1 <= n - 3) {
-        if (optFindMatch(data, i + 1, n, CHAIN_GREEDY, false) && OPT_M_LEN > mLen) take = false;
-      }
+      if (i + 1 <= n - 3 && longestG[i + 1] > mLen) take = false;
       if (!take) {
         freqL[data[i]]++;
         opsLiteral(ops, data[i]);
@@ -1361,19 +1441,57 @@ function greedyParse(data, freqL, freqD) {
         freqL[LEN_SYM[mLen]]++;
         freqD[DIST_SYM[mDist]]++;
         opsMatch(ops, mLen, mDist);
-        const end = i + mLen;
-        for (let p = i + 1; p < end && p + 3 <= n; p++) optInsert(data, p);
-        i = end;
+        i += mLen;
       }
     } else {
       freqL[data[i]]++;
       opsLiteral(ops, data[i]);
-      if (i + 3 <= n) optInsert(data, i);
       i++;
     }
   }
   freqL[256]++;
   return ops;
+}
+
+// The match scan, shared by the optimal parse and (v17) the greedy seed
+// parse. Walks every position's chain once at the full cap and records the
+// longest match, the longest short-distance match, and — for the greedy seed
+// parse — the longest match after exactly CHAIN_GREEDY steps (snapshots in
+// longestG/mdistG; see greedyParse for why the snapshot equals a fresh
+// greedy walk). OPT_SNAP_AT is set only for this scan; the snapshot arrays
+// are keyed on the current CHAIN_GREEDY via matchCache.snapCap.
+function buildMatches(data, cap, multi, matchCache) {
+  const n = data.length;
+  const longest = new Int16Array(n);
+  const mdist = new Int32Array(n);
+  const longest2 = new Int16Array(n);
+  const mdist2 = new Int32Array(n);
+  const longestG = new Int16Array(n);
+  const mdistG = new Int32Array(n);
+  OPT_HEAD.fill(-1);
+  OPT_SNAP_AT = CHAIN_GREEDY;
+  for (let i = 0; i < n; i++) {
+    if (i + 3 <= n) {
+      const found = optFindMatch(data, i, n, cap, multi);
+      if (found) {
+        longest[i] = OPT_M_LEN; mdist[i] = OPT_M_DIST;
+        // Only the multi-distance parse reads the short match; skip the
+        // two writes (and their cache footprint) on single-distance parses.
+        if (multi) { longest2[i] = OPT_M_LEN2; mdist2[i] = OPT_M_DIST2; }
+      }
+      longestG[i] = OPT_SNAP_LEN; mdistG[i] = OPT_SNAP_DIST;
+      optInsert(data, i, OPT_LAST_HASH);
+    }
+  }
+  OPT_SNAP_AT = 0;
+  if (matchCache !== null) {
+    matchCache.data = data; matchCache.cap = cap; matchCache.multi = multi;
+    matchCache.steps = SHORT_STEPS; matchCache.dist = SHORT_DIST;
+    matchCache.longest = longest; matchCache.mdist = mdist;
+    matchCache.longest2 = longest2; matchCache.mdist2 = mdist2;
+    matchCache.longestG = longestG; matchCache.mdistG = mdistG;
+    matchCache.snapCap = CHAIN_GREEDY;
+  }
 }
 
 // Optimal parse with the given code lengths and chain cap; returns the op
@@ -1398,33 +1516,15 @@ function optimalParse(data, litLen, distLen, cap, multi = false, matchCache = nu
     longest = matchCache.longest; mdist = matchCache.mdist;
     longest2 = matchCache.longest2; mdist2 = matchCache.mdist2;
   } else {
-    longest = new Int16Array(n);
-    mdist = new Int32Array(n);
-    longest2 = new Int16Array(n);
-    mdist2 = new Int32Array(n);
-    OPT_HEAD.fill(-1);
-    for (let i = 0; i < n; i++) {
-      if (i + 3 <= n) {
-        if (optFindMatch(data, i, n, cap, multi)) {
-          longest[i] = OPT_M_LEN; mdist[i] = OPT_M_DIST;
-          // Only the multi-distance parse reads the short match; skip the
-          // two writes (and their cache footprint) on single-distance parses.
-          if (multi) { longest2[i] = OPT_M_LEN2; mdist2[i] = OPT_M_DIST2; }
-        }
-        optInsert(data, i);
-      }
-    }
-    if (matchCache !== null) {
-      matchCache.data = data; matchCache.cap = cap; matchCache.multi = multi;
-      matchCache.steps = SHORT_STEPS; matchCache.dist = SHORT_DIST;
-      matchCache.longest = longest; matchCache.mdist = mdist;
-      matchCache.longest2 = longest2; matchCache.mdist2 = mdist2;
-    }
+    buildMatches(data, cap, multi, matchCache);
+    longest = matchCache.longest; mdist = matchCache.mdist;
+    longest2 = matchCache.longest2; mdist2 = matchCache.mdist2;
   }
   // Cost of a match of length `end` excluding the distance part, indexed
   // by end length: costLit[LEN_SYM[end]] + LEN_EBITS[end]. All costs are
   // integers, so precomputing the sum is exact.
-  const endCost = new Float64Array(259);
+  // v17: Int32 end costs (all DP costs are integers; see cost below).
+  const endCost = new Int32Array(259);
   for (let L = 3; L <= 258; L++) endCost[L] = costLit[LEN_SYM[L]] + LEN_EBITS[L];
   // v15: reuse the DP/backtrack scratch across calls instead of allocating
   // ~75-110 MB of zero-filled arrays per optimal parse (15 parses per run).
@@ -1433,9 +1533,7 @@ function optimalParse(data, litLen, distLen, cap, multi = false, matchCache = nu
   // backtrack before being read — so reuse changes no value.
   if (OPT_SCRATCH === null || OPT_SCRATCH.cost.length < n + 1) {
     OPT_SCRATCH = {
-      cost: new Float64Array(n + 1),
-      costStamp: new Int32Array(n + 1),
-      costGen: 0,
+      cost: new Int32Array(n + 1),
       cPrev: new Int32Array(n + 1),
       cLen: new Int32Array(n + 1),
       cDist: new Int32Array(n + 1),
@@ -1445,24 +1543,23 @@ function optimalParse(data, litLen, distLen, cap, multi = false, matchCache = nu
     };
   }
   const cost = OPT_SCRATCH.cost;
-  // v16: generation stamps instead of filling cost[] with Infinity every
-  // call (up to 3.7M doubles x ~15 parses/run — the fill alone is ~0.3 s).
-  // A cost slot is valid only when its stamp equals the current generation;
-  // every write below stamps its slot, and every read checks the stamp.
-  let gen = OPT_SCRATCH.costGen + 1;
-  if (gen >= 2147483647) { OPT_SCRATCH.costStamp.fill(0); gen = 1; }
-  OPT_SCRATCH.costGen = gen;
-  const costStamp = OPT_SCRATCH.costStamp;
-  costStamp[0] = gen;
+  // v17: Int32 costs + a plain fill instead of v16's generation stamps.
+  // Every DP cost is an integer number of bits (max total < 2^31: at most
+  // ~48 bits per position over <= 3.7M positions), so Int32 is exact and
+  // halves the array's memory traffic vs Float64; the fill writes 4 bytes
+  // per slot (the stamp scheme's per-candidate stamp load + branch cost
+  // more than the fill). The top-of-loop stamp check is also dead: the
+  // literal transition from i-1 always writes cost[i] (or it was already
+  // written cheaper), so by induction every position is valid when reached.
+  cost.fill(2147483647, 0, n + 1);
   cost[0] = 0;
   const cPrev = OPT_SCRATCH.cPrev;
   const cLen = OPT_SCRATCH.cLen;
   const cDist = OPT_SCRATCH.cDist;
   for (let i = 0; i < n; i++) {
-    if (costStamp[i] !== gen) continue;
     const ci = cost[i];
     const cl = ci + costLit[data[i]];
-    if (costStamp[i + 1] !== gen || cl < cost[i + 1]) { cost[i + 1] = cl; costStamp[i + 1] = gen; cPrev[i + 1] = i; cLen[i + 1] = 1; }
+    if (cl < cost[i + 1]) { cost[i + 1] = cl; cPrev[i + 1] = i; cLen[i + 1] = 1; }
     const L = longest[i];
     if (L >= 3) {
       // Try the longest match, then — when multi-distance parsing is on —
@@ -1481,7 +1578,7 @@ function optimalParse(data, litLen, distLen, cap, multi = false, matchCache = nu
       for (let e = 0; e < LEN_END.length; e++) {
         const end = LEN_END[e] >= L ? L : LEN_END[e];
         const c = ci + dc + endCost[end];
-        if (costStamp[i + end] !== gen || c < cost[i + end]) { cost[i + end] = c; costStamp[i + end] = gen; cPrev[i + end] = i; cLen[i + end] = end; cDist[i + end] = d; }
+        if (c < cost[i + end]) { cost[i + end] = c; cPrev[i + end] = i; cLen[i + end] = end; cDist[i + end] = d; }
         if (LEN_END[e] >= L) break;
       }
       if (multi && longest2[i] >= 3 && mdist2[i] !== mdist[i]) {
@@ -1491,7 +1588,7 @@ function optimalParse(data, litLen, distLen, cap, multi = false, matchCache = nu
         for (let e = 0; e < LEN_END.length; e++) {
           const end = LEN_END[e] >= L2 ? L2 : LEN_END[e];
           const c = ci + dc + endCost[end];
-          if (costStamp[i + end] !== gen || c < cost[i + end]) { cost[i + end] = c; costStamp[i + end] = gen; cPrev[i + end] = i; cLen[i + end] = end; cDist[i + end] = d; }
+          if (c < cost[i + end]) { cost[i + end] = c; cPrev[i + end] = i; cLen[i + end] = end; cDist[i + end] = d; }
           if (LEN_END[e] >= L2) break;
         }
       }
@@ -1625,12 +1722,16 @@ function emitBlock(data, bw, isLast, iterate, chainCap, multi = false) {
   const n = data.length;
   const freqL1 = new Uint32Array(288);
   const freqD1 = new Uint32Array(30);
-  const opsG = greedyParse(data, freqL1, freqD1);
+  // v17: the match scan runs first and feeds BOTH parses — the greedy seed
+  // parse reads its snapshots instead of re-walking every chain (see
+  // greedyParse), and the optimal parse reuses the arrays via matchCache.
+  const matchCache = {};
+  buildMatches(data, chainCap, multi, matchCache);
+  const opsG = greedyParse(data, freqL1, freqD1, matchCache);
   ensureTwoSymbols(freqL1);
   ensureTwoSymbols(freqD1);
   const litLen1 = huffmanLengths(freqL1, 15);
   const distLen1 = huffmanLengths(freqD1, 15);
-  const matchCache = {};
   let opsO = optimalParse(data, litLen1, distLen1, chainCap, multi, matchCache);
 
   // Choose between the greedy and the optimal parse, weighing both under the
