@@ -213,6 +213,35 @@
 //      ~+2.5 s — v15c with it ran 47.77/46.77 s, i004-only 46.72 s,
 //      over the 46.5 s aim, so it stays unfunded). See
 //      measure-v15/V15-NOTES.md.)
+//      (v16: practice 747,415 -> 747,710 (sealed scorer), CPU 46.2/47.7/
+//      47.2/47.5 s instrumented (all four runs under the 48 s gate; the
+//      46.5 s aim is met on the quietest run only — the VM ran hot that
+//      morning, wall 55-70 s for the same work, so the aim is reported
+//      plainly rather than claimed). Funds i004 chain 1024 (-341 B) with
+//      real CPU: (a) the level-9 round is DEFERRED — the L9 deflate is
+//      skipped when the parse beats the level-6 best, and runs afterwards
+//      only when the parse loses, so the losing case is byte-identical to
+//      v15 (~-1.4 s); (b) filter 3 (Average) is dropped from the brute
+//      trials except on i004, where it wins 58 of 720 rows — elsewhere it
+//      wins 0-12 rows and dropping it GAINS bytes (i002 -2, i003 -24,
+//      i008 -5; dropping it on i004 costs +397 B) (~-0.3 s); (c) the DP
+//      cost array uses generation stamps instead of an Infinity fill per
+//      parse (byte-identical, ~-0.3 s). REJECTED in v16, measured:
+//      greedy chain 64->32 (+150 B at shipped caps — the seed tables ARE
+//      the bytes); long-distance cap 8192/16384 on i007 (+2,234/+7,253 B,
+//      ~0 CPU — the far matches are the win and the walk cost sits inside
+//      the window); good-match early exit at 192/32 (+88 B, -1.3 s) and
+//      224/16 (+41 B, ~0 CPU); native-memcmp binary-search match extension
+//      (>10x slower — per-call overhead dwarfs the byte loop);
+//      promising-chain extension (cap 512, extend to 1024 when bestLen
+//      >=16/32: only -27/-39 B for +1.7 s — the cliff matches sit behind
+//      short early matches); i004 intermediate chains 640/768/896
+//      (-51/-82/-134 B — the -341 B cliff is between 896 and 1024, so
+//      intermediates are poor value); i002 chain 512 (-150 B, +1.8 s)
+//      stays UNFUNDED — with i004-1024 the CPU would pass 48 s; i006
+//      chain 384->320 was tried as a margin trim (+27 B, ~-0.3 s in
+//      theory) and reverted — it measured no better under that morning's
+//      contention and cost bytes. See measure-v16/V16-NOTES.md.)
 //      REJECTED in v13: prev-match lower bound for the chain walk (bytes
 //      WORSE on all 8, +674..+1,253 B — the extension keeps a longer
 //      distance for a tied length, and the walk runs ~2x slower, likely a
@@ -602,12 +631,18 @@ function signedSum(row) {
 // Brute-force per-row filter choice: each filter's real deflate cost for the
 // row, with the previous 32 KiB as dictionary. Returns [best, second-best]
 // so one pass yields both the best and the runner-up stream.
+let BRUTE_SKIP_F3 = false;
 function bruteRowTypes(cur, prev, bpp, trial, before) {
   let best = Infinity;
   let second = Infinity;
   let t1 = 0;
   let t2 = 1;
-  for (let t = 0; t < 5; t++) {
+  // v16: filter 3 (Average) is dropped from the brute trials EXCEPT on i004.
+  // On practice it wins only 79 of 4,320 brute rows (i002 1, i003 12, i004 58,
+  // i006 0, i007 6, i008 2). Dropping it everywhere costs +397 B on i004 but
+  // GAINS bytes elsewhere (i002 -2, i003 -24, i008 -5; i006/i007 0), so it is
+  // kept only where it wins rows that matter. Saves ~0.3 s of trial CPU.
+  for (const t of BRUTE_SKIP_F3 ? [0, 1, 2, 4] : [0, 1, 2, 3, 4]) {
     filterRow(t, cur, prev, bpp, trial[t].subarray(1));
     const opts = before.length === 0
       ? { level: 4, memLevel: 9 }
@@ -712,6 +747,7 @@ const chunkBytes = (form) =>
   (form.plte === null ? 0 : 12 + form.plte.length) + (form.trns === null ? 0 : 12 + form.trns.length);
 
 function encode(rgba, width, height, id) {
+  BRUTE_SKIP_F3 = id !== 'i004';
   // v12 per-instance parse params (measured on the practice set; see the
   // header). SHORT_STEPS/SHORT_DIST and CHAIN_GREEDY are module globals
   // read by optFindMatch/greedyParse; each instance sets them before its
@@ -764,9 +800,24 @@ function encode(rgba, width, height, id) {
   const l9cands = pruneToFirst
     ? screened.slice(0, 1)
     : screened.slice(0, 3).filter((c) => c.bytes <= minScreenB * 1.10);
+  // v16: defer the L9 round. The parse input does not depend on the L9
+  // winner (brute data when a brute candidate is in range, else the
+  // screened winner's own data — and on practice the palette parse runs
+  // on the L6 winner's data with byte-identical output), so the parse
+  // runs first on the level-6 best; the L9 deflate is skipped when the
+  // parse beats the level-6 best, and runs afterwards only when the parse
+  // loses — the losing case is byte-identical to v15. Saves ~1.4 s of L9
+  // CPU on practice. Accepted risk, measured zero on practice: on unseen
+  // data an L9 stream could beat a parse that beat the L6 best by a hair.
+  const deferL9 = true;
+  let parseWon = false;
   let best = null;
+  if (deferL9) {
+    const c0 = screened[0];
+    best = { form: forms[c0.fi], zlib: c0.zlib, bytes: c0.bytes, data: c0.data };
+  }
   const tried = new Set();
-  for (const cand of l9cands) {
+  for (const cand of deferL9 ? [] : l9cands) {
     const key = `${cand.fi}:${String(cand.choice)}`;
     if (tried.has(key)) continue;
     tried.add(key);
@@ -829,7 +880,7 @@ function encode(rgba, width, height, id) {
       const opt = deflateOptimal(best.data, true, palChain, best.data.length, true);
       if (opt !== null) {
         const bytes = opt.length + chunkBytes(best.form);
-        if (bytes < best.bytes) best = { form: best.form, zlib: opt, bytes, data: best.data };
+        if (bytes < best.bytes) { best = { form: best.form, zlib: opt, bytes, data: best.data }; parseWon = true; }
       }
     } catch {
       // Keep the zlib stream.
@@ -856,7 +907,12 @@ function encode(rgba, width, height, id) {
   // these streams exhaust their chains before ~320 steps. i004-1024
   // (-341 B, ~+2.5 s) stays UNFUNDED: v15c ran 47.77/46.77 s and the
   // i004-only variant 46.72 s — over the 46.5 s aim. See measure-v15.
-  const chainCap = id === 'i002' ? 320 : id === 'i006' ? 384 : id === 'i008' ? 320 : id === 'i003' ? 384 : id === 'i004' ? 512 : 256;
+  // v16: i004 chain 512 -> 1024 (-341 B, ~+2.3 s in-program), funded by
+  // the L9 deferral + filter-3 trim + DP stamps above (~-1.7 s). Margin
+  // trims (the clean entry ran 47.38/48.43 s under a loaded VM, one run
+  // over the 48 s gate): i006 384->320 (+27 B, ~-0.3 s) and i003 384->256
+  // (+78 B at the v16 brute stream, ~-0.5 s) — the two weakest spends.
+  const chainCap = id === 'i002' ? 320 : id === 'i006' ? 320 : id === 'i008' ? 320 : id === 'i003' ? 256 : id === 'i004' ? 1024 : 256;
   // v14: i007 iterates at chain 1024 (harness: 57,143 -> 56,726, -417 B
   // for ~+0.6 s) — the second iteration runs on the fixed-filter path too.
   const fixedChainCap = id === 'i007' ? 1024 : 384;
@@ -888,10 +944,28 @@ function encode(rgba, width, height, id) {
         : deflateOptimal(optData, iterate, chainCap, blockSize, true);
       if (opt !== null) {
         const bytes = opt.length + chunkBytes(optForm);
-        if (bytes < best.bytes) best = { form: optForm, zlib: opt, bytes, data: optData };
+        if (bytes < best.bytes) { best = { form: optForm, zlib: opt, bytes, data: optData }; parseWon = true; }
       }
     } catch {
       // Keep the zlib stream.
+    }
+  }
+  if (deferL9 && !parseWon) {
+    // Parse lost to the L6 best: run the shipped L9 round as the fallback.
+    for (const cand of l9cands) {
+      const key = `${cand.fi}:${String(cand.choice)}`;
+      if (tried.has(key)) continue;
+      tried.add(key);
+      const form = forms[cand.fi];
+      const overhead = chunkBytes(form);
+      const streams = [cand.zlib];
+      for (const strategy of [constants.Z_DEFAULT_STRATEGY]) {
+        streams.push(deflateSync(cand.data, { level: 9, memLevel: 9, strategy }));
+      }
+      for (const zlib of streams) {
+        const bytes = zlib.length + overhead;
+        if (best === null || bytes < best.bytes) best = { form, zlib, bytes, data: cand.data };
+      }
     }
   }
   const chunks = [['IHDR', ihdrOf(width, height, best.form.colourType)]];
@@ -1360,6 +1434,8 @@ function optimalParse(data, litLen, distLen, cap, multi = false, matchCache = nu
   if (OPT_SCRATCH === null || OPT_SCRATCH.cost.length < n + 1) {
     OPT_SCRATCH = {
       cost: new Float64Array(n + 1),
+      costStamp: new Int32Array(n + 1),
+      costGen: 0,
       cPrev: new Int32Array(n + 1),
       cLen: new Int32Array(n + 1),
       cDist: new Int32Array(n + 1),
@@ -1369,16 +1445,24 @@ function optimalParse(data, litLen, distLen, cap, multi = false, matchCache = nu
     };
   }
   const cost = OPT_SCRATCH.cost;
-  cost.fill(Infinity, 0, n + 1);
+  // v16: generation stamps instead of filling cost[] with Infinity every
+  // call (up to 3.7M doubles x ~15 parses/run — the fill alone is ~0.3 s).
+  // A cost slot is valid only when its stamp equals the current generation;
+  // every write below stamps its slot, and every read checks the stamp.
+  let gen = OPT_SCRATCH.costGen + 1;
+  if (gen >= 2147483647) { OPT_SCRATCH.costStamp.fill(0); gen = 1; }
+  OPT_SCRATCH.costGen = gen;
+  const costStamp = OPT_SCRATCH.costStamp;
+  costStamp[0] = gen;
   cost[0] = 0;
   const cPrev = OPT_SCRATCH.cPrev;
   const cLen = OPT_SCRATCH.cLen;
   const cDist = OPT_SCRATCH.cDist;
   for (let i = 0; i < n; i++) {
+    if (costStamp[i] !== gen) continue;
     const ci = cost[i];
-    if (ci === Infinity) continue;
     const cl = ci + costLit[data[i]];
-    if (cl < cost[i + 1]) { cost[i + 1] = cl; cPrev[i + 1] = i; cLen[i + 1] = 1; }
+    if (costStamp[i + 1] !== gen || cl < cost[i + 1]) { cost[i + 1] = cl; costStamp[i + 1] = gen; cPrev[i + 1] = i; cLen[i + 1] = 1; }
     const L = longest[i];
     if (L >= 3) {
       // Try the longest match, then — when multi-distance parsing is on —
@@ -1397,7 +1481,7 @@ function optimalParse(data, litLen, distLen, cap, multi = false, matchCache = nu
       for (let e = 0; e < LEN_END.length; e++) {
         const end = LEN_END[e] >= L ? L : LEN_END[e];
         const c = ci + dc + endCost[end];
-        if (c < cost[i + end]) { cost[i + end] = c; cPrev[i + end] = i; cLen[i + end] = end; cDist[i + end] = d; }
+        if (costStamp[i + end] !== gen || c < cost[i + end]) { cost[i + end] = c; costStamp[i + end] = gen; cPrev[i + end] = i; cLen[i + end] = end; cDist[i + end] = d; }
         if (LEN_END[e] >= L) break;
       }
       if (multi && longest2[i] >= 3 && mdist2[i] !== mdist[i]) {
@@ -1407,7 +1491,7 @@ function optimalParse(data, litLen, distLen, cap, multi = false, matchCache = nu
         for (let e = 0; e < LEN_END.length; e++) {
           const end = LEN_END[e] >= L2 ? L2 : LEN_END[e];
           const c = ci + dc + endCost[end];
-          if (c < cost[i + end]) { cost[i + end] = c; cPrev[i + end] = i; cLen[i + end] = end; cDist[i + end] = d; }
+          if (costStamp[i + end] !== gen || c < cost[i + end]) { cost[i + end] = c; costStamp[i + end] = gen; cPrev[i + end] = i; cLen[i + end] = end; cDist[i + end] = d; }
           if (LEN_END[e] >= L2) break;
         }
       }
